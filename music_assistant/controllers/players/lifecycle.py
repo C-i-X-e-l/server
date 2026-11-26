@@ -35,7 +35,6 @@ from music_assistant_models.errors import (
 from music_assistant.constants import (
     ATTR_FAKE_POWER,
     CONF_CACHED_ARP_MAC,
-    CONF_PLAYER_DSP,
     CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_REPORTED_MAC,
@@ -984,10 +983,10 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             self.mass.config.remove_protocol_record(protocol_id)
         for key in (
             f"{CONF_PLAYERS}/{player_id}",
-            f"{CONF_PLAYER_DSP}/{player_id}",
             f"{CONF_PLAYER_QUEUES}/{self.mass.player_queues.queue_id_for(player_id)}",
         ):
             self.mass.config.remove(key)
+        self.mass.config.remove_player_dsp_config(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
         # pointing at a player whose config was just wiped
