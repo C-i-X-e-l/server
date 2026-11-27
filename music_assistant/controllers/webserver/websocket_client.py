@@ -36,6 +36,7 @@ from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
 from music_assistant_models.translations import TRANSLATION_RESOLVER
 
 from music_assistant.constants import HOMEASSISTANT_SYSTEM_USER, VERBOSE_LOG_LEVEL
+from music_assistant.controllers.room_correction.blind import BLIND_EVENT_ID
 from music_assistant.helpers.api import (
     APICommandHandler,
     api_error_message,
@@ -628,11 +629,17 @@ class WebsocketClientHandler:
         def handle_event(event: MassEvent) -> None:
             # access goes by player, and a queue event is about the player of the queue
             object_id = event.object_id
+            # the blind block of a room correction session is filtered by its player too
+            blind_block = (
+                event.event == EventType.PROVIDER_EVENT and event.object_id == BLIND_EVENT_ID
+            )
             if object_id and event.event in QUEUE_EVENTS:
                 object_id = self.mass.player_queues.player_id_for(object_id)
             elif event.event == EventType.ROOM_CORRECTION_SESSION_UPDATED:
                 # a room correction session is an object of its own, filtered by its player
                 object_id = event.data.player_id
+            elif blind_block:
+                object_id = event.data["player_id"]
             # Latch the bound player's private status on every event, before applying the
             # filter: the user may be unrestricted now and restricted later, and the flag
             # must already be set so the owner still receives the player's removal event.
@@ -641,21 +648,24 @@ class WebsocketClientHandler:
             player_filter = player_access_filter(self._authenticated_user)
             if (
                 player_filter is not None
-                and event.event
-                in (
-                    EventType.PLAYER_ADDED,
-                    EventType.PLAYER_REMOVED,
-                    EventType.PLAYER_UPDATED,
-                    EventType.PLAYER_DSP_CONFIG_UPDATED,
-                    EventType.PLAYER_DSP_APPLIED,
-                    EventType.PLAYER_SLEEP_TIMER_UPDATED,
-                    EventType.QUEUE_ADDED,
-                    EventType.QUEUE_ITEMS_UPDATED,
-                    EventType.QUEUE_TIME_UPDATED,
-                    EventType.QUEUE_UPDATED,
-                    EventType.ROOM_CORRECTION_SETTING_UPDATED,
-                    EventType.ROOM_CORRECTION_PROFILES_UPDATED,
-                    EventType.ROOM_CORRECTION_SESSION_UPDATED,
+                and (
+                    blind_block
+                    or event.event
+                    in (
+                        EventType.PLAYER_ADDED,
+                        EventType.PLAYER_REMOVED,
+                        EventType.PLAYER_UPDATED,
+                        EventType.PLAYER_DSP_CONFIG_UPDATED,
+                        EventType.PLAYER_DSP_APPLIED,
+                        EventType.PLAYER_SLEEP_TIMER_UPDATED,
+                        EventType.QUEUE_ADDED,
+                        EventType.QUEUE_ITEMS_UPDATED,
+                        EventType.QUEUE_TIME_UPDATED,
+                        EventType.QUEUE_UPDATED,
+                        EventType.ROOM_CORRECTION_SETTING_UPDATED,
+                        EventType.ROOM_CORRECTION_PROFILES_UPDATED,
+                        EventType.ROOM_CORRECTION_SESSION_UPDATED,
+                    )
                 )
                 and object_id
                 and object_id not in player_filter
