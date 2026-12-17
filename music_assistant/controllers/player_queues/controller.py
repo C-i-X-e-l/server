@@ -113,6 +113,9 @@ from music_assistant.controllers.player_queues.stream_feeder import StreamFeeder
 from music_assistant.controllers.player_queues.stream_slots import StreamSlotsMixin
 from music_assistant.controllers.players.constants import SwitchedOffAction
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.smart_fades.level_crossfade import (
+    sync_level_crossfade_config,
+)
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -383,6 +386,7 @@ class PlayerQueuesController(
         await super().update_config(config, changed_keys)
         if not any(key.startswith("values/") for key in changed_keys):
             return
+        sync_level_crossfade_config(self.mass, changed_keys)
         # queues that follow a changed global value may flip their effective toggles or derived
         # indicators, so refresh and signal them (the audible effect lands on the next transition)
         for queue_data in self._queue_data.values():

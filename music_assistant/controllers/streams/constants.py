@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 from music_assistant_models.enums import ContentType, MediaType, VolumeNormalizationMode
 
@@ -315,6 +315,66 @@ def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
             CONF_ENTRY_CROSSFADE_DURATION.default_value,
         ),
     )
+
+
+# Level-triggered crossfade configuration keys (stored under the player_queues core module)
+CONF_LEVEL_CROSSFADE_PRESET: Final[str] = "level_crossfade_preset"
+CONF_LEVEL_CROSSFADE_LOOKAHEAD: Final[str] = "level_crossfade_lookahead"
+CONF_LEVEL_CROSSFADE_TRIGGER_DB: Final[str] = "level_crossfade_trigger_db"
+CONF_LEVEL_CROSSFADE_REFERENCE: Final[str] = "level_crossfade_reference"
+CONF_LEVEL_CROSSFADE_MIN_OVERLAP: Final[str] = "level_crossfade_min_overlap"
+CONF_LEVEL_CROSSFADE_MAX_OVERLAP: Final[str] = "level_crossfade_max_overlap"
+CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE: Final[str] = "level_crossfade_fade_out_curve"
+CONF_LEVEL_CROSSFADE_FADE_IN_PCT: Final[str] = "level_crossfade_fade_in_pct"
+CONF_LEVEL_CROSSFADE_TRIM_FALL_DB: Final[str] = "level_crossfade_trim_fall_db"
+CONF_LEVEL_CROSSFADE_TRIM_RISE_DB: Final[str] = "level_crossfade_trim_rise_db"
+CONF_LEVEL_CROSSFADE_SMOOTH_MS: Final[str] = "level_crossfade_smooth_ms"
+CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION: Final[str] = "level_crossfade_min_track_duration"
+
+LEVEL_CROSSFADE_PRESET_CUSTOM: Final[str] = "custom"
+LEVEL_CROSSFADE_SLIDER_KEYS: Final[tuple[str, ...]] = (
+    CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+    CONF_LEVEL_CROSSFADE_TRIGGER_DB,
+    CONF_LEVEL_CROSSFADE_REFERENCE,
+    CONF_LEVEL_CROSSFADE_MIN_OVERLAP,
+    CONF_LEVEL_CROSSFADE_MAX_OVERLAP,
+    CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+    CONF_LEVEL_CROSSFADE_FADE_IN_PCT,
+    CONF_LEVEL_CROSSFADE_TRIM_FALL_DB,
+    CONF_LEVEL_CROSSFADE_TRIM_RISE_DB,
+    CONF_LEVEL_CROSSFADE_SMOOTH_MS,
+    CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+)
+
+DEFAULT_LEVEL_CROSSFADE_PRESET: Final[str] = "radio"
+DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD: Final[int] = 20
+DEFAULT_LEVEL_CROSSFADE_TRIGGER_DB: Final[int] = -25
+DEFAULT_LEVEL_CROSSFADE_REFERENCE: Final[Literal["peak_relative", "absolute"]] = "peak_relative"
+DEFAULT_LEVEL_CROSSFADE_MIN_OVERLAP: Final[float] = 0.05
+DEFAULT_LEVEL_CROSSFADE_MAX_OVERLAP: Final[float] = 8.5
+DEFAULT_LEVEL_CROSSFADE_FADE_OUT_CURVE: Final[float] = 1.7
+DEFAULT_LEVEL_CROSSFADE_FADE_IN_PCT: Final[int] = 0
+DEFAULT_LEVEL_CROSSFADE_TRIM_FALL_DB: Final[int] = -46
+DEFAULT_LEVEL_CROSSFADE_TRIM_RISE_DB: Final[int] = -24
+DEFAULT_LEVEL_CROSSFADE_SMOOTH_MS: Final[int] = 20
+DEFAULT_LEVEL_CROSSFADE_MIN_TRACK_DURATION: Final[int] = 0
+
+
+def get_level_crossfade_lookahead(mass: MusicAssistant) -> float:
+    """
+    Return the configured lookahead tail window for level-triggered crossfade, in seconds.
+
+    :param mass: The Music Assistant instance to read the setting from.
+    """
+    raw = mass.config.get_raw_core_config_value(
+        CONF_PLAYER_QUEUES,
+        CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+        DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
+    )
+    try:
+        return max(3.0, float(DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD if raw is None else raw))
+    except TypeError, ValueError:
+        return float(DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD)
 
 
 def _get_default_buffer_size() -> str:

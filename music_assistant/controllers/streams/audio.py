@@ -109,6 +109,7 @@ from music_assistant.controllers.streams.audio_processing import (
 )
 from music_assistant.controllers.streams.constants import (
     CONF_ALLOW_CROSSFADE_SAME_ALBUM,
+    DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     HLS_RADIO_INPUT_BURST,
     HLS_RADIO_SEGMENT_RETRIES,
@@ -125,6 +126,7 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    get_level_crossfade_lookahead,
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -141,6 +143,7 @@ from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
+from music_assistant.controllers.streams.smart_fades.level_crossfade import LevelCrossFade
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     confirmed_source_length,
@@ -448,15 +451,23 @@ def frame_aligned_pcm_size(seconds: float, pcm_format: AudioFormat) -> int:
     return int(pcm_format.pcm_sample_size * seconds) // frame_size * frame_size
 
 
-def fade_window_seconds(crossfade_mode: CrossfadeMode, standard_crossfade_duration: float) -> float:
+def fade_window_seconds(
+    crossfade_mode: CrossfadeMode,
+    standard_crossfade_duration: float,
+    *,
+    level_crossfade_lookahead: float = DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
+) -> float:
     """
     Return the longest overlap a crossfade mode fades over, in seconds.
 
     :param crossfade_mode: The crossfade mode.
     :param standard_crossfade_duration: The configured standard crossfade duration.
+    :param level_crossfade_lookahead: Configured lookahead window for level-triggered crossfade.
     """
     if crossfade_mode == CrossfadeMode.SMART_CROSSFADE:
         return SMART_CROSSFADE_DURATION
+    if crossfade_mode == CrossfadeMode.LEVEL_CROSSFADE:
+        return max(float(MIN_CROSSFADE_DURATION), level_crossfade_lookahead)
     return standard_crossfade_duration
 
 
@@ -465,6 +476,8 @@ def held_tail_seconds(
     crossfade_mode: CrossfadeMode,
     standard_crossfade_duration: float,
     item_duration: float | None,
+    *,
+    level_crossfade_lookahead: float = DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
 ) -> float:
     """
     Return how many seconds of an item's tail to hold back for the fade into the next item.
@@ -476,13 +489,18 @@ def held_tail_seconds(
     :param crossfade_mode: The mode of the fade out of the item.
     :param standard_crossfade_duration: The configured standard crossfade duration.
     :param item_duration: The duration of the item, if known.
+    :param level_crossfade_lookahead: Configured lookahead window for level-triggered crossfade.
     """
     if tail_overlap is not None:
         # a declared overlap is held back exactly
         if tail_overlap.duration < MIN_VOICE_OVER_DURATION:
             return 0
         return tail_overlap.duration
-    window = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+    window = fade_window_seconds(
+        crossfade_mode,
+        standard_crossfade_duration,
+        level_crossfade_lookahead=level_crossfade_lookahead,
+    )
     window = min(window, int(item_duration / 2) if item_duration else window)
     # skip crossfade if buffer would be too small to be meaningful
     if window < MIN_CROSSFADE_DURATION:
@@ -734,7 +752,11 @@ class _IncomingFadePrefetcher:
         if tail_overlap is not None:
             overlap = tail_overlap.duration + VOICE_OVER_RAMP
         else:
-            overlap = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+            overlap = fade_window_seconds(
+                crossfade_mode,
+                standard_crossfade_duration,
+                level_crossfade_lookahead=get_level_crossfade_lookahead(self._audio.mass),
+            )
         # never read a track to its end in the background: that would report it to its
         # provider as streamed before a single second of it has reached the player.
         # A track always plays at its own pace, so what is left of it after the seek is
@@ -2162,7 +2184,11 @@ class StreamsAudio:
             crossfade_buffer_duration = 0
         else:
             crossfade_buffer_duration = held_tail_seconds(
-                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
+                tail_overlap,
+                crossfade_mode,
+                standard_crossfade_duration,
+                streamdetails.duration,
+                level_crossfade_lookahead=get_level_crossfade_lookahead(self.mass),
             )
         frame_size = pcm_frame_size(pcm_format)
         crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
@@ -2777,6 +2803,7 @@ class StreamsAudio:
                     item_crossfade_mode,
                     standard_crossfade_duration,
                     queue_track.streamdetails.duration,
+                    level_crossfade_lookahead=get_level_crossfade_lookahead(self.mass),
                 )
                 frame_size = pcm_frame_size(pcm_format)
                 crossfade_buffer_size = frame_aligned_pcm_size(
@@ -2871,7 +2898,7 @@ class StreamsAudio:
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
                         applied_mode = applied_crossfade_mode(crossfade_smart_fade, transition_mode)
-                        if isinstance(crossfade_smart_fade, StandardCrossFade):
+                        if isinstance(crossfade_smart_fade, (StandardCrossFade, LevelCrossFade)):
                             # A standard fade blends its overlap and passes everything after it
                             # through untouched, so only the overlap has to be in hand before
                             # the transition can start. Holding back the rest buys nothing and
@@ -5312,7 +5339,14 @@ class StreamsAudio:
         voice_over = crossfade_mode == CrossfadeMode.VOICE_OVER
         window = fade_out_seconds
         if not voice_over:
-            window = min(fade_window_seconds(crossfade_mode, standard_crossfade_duration), window)
+            window = min(
+                fade_window_seconds(
+                    crossfade_mode,
+                    standard_crossfade_duration,
+                    level_crossfade_lookahead=get_level_crossfade_lookahead(self.mass),
+                ),
+                window,
+            )
         if audio_buffer.eof:
             # the source is done, so what is resident is all there will ever be
             window = min(window, audio_buffer.duration_available / playback_speed)

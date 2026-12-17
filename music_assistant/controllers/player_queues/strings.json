@@ -42,18 +42,83 @@
     },
     "crossfade_mode": {
       "label": "Crossfade mode",
-      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
+      "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.\n\nLevel-triggered crossfade measures each outgoing track's audio level directly and trims leading and trailing silence for crisp, asymmetric transitions without stepping on cold endings or quiet intros, with no audio analysis provider required.",
       "options": {
         "standard_crossfade": "Standard crossfade",
         "smart_crossfade": "Smart crossfade",
+        "level_crossfade": "Level-triggered crossfade",
         "global": "Global"
       },
       "option_descriptions": {
+        "level_crossfade": "Triggers transitions from the outgoing track's audio level and trims silence without requiring audio analysis.",
         "global": "Follow the default for all players."
       },
       "disabled_reasons": {
         "smart_crossfade": "Not available on this server: smart crossfade needs the smart fades analysis provider and a larger audio buffer (balanced or higher)."
       }
+    },
+    "level_crossfade_preset": {
+      "label": "Level-triggered preset",
+      "description": "Starting profile for level-triggered crossfade. Choosing a preset applies its slider values on save; editing any slider switches this to Custom.",
+      "options": {
+        "radio": "Radio",
+        "auto": "Auto",
+        "classic_5s": "Classic crossfade (5s)",
+        "club": "Club",
+        "gap_killer": "Gap killer only",
+        "live_music": "Live music",
+        "variable_time": "Variable time (tight)",
+        "continuous": "Continuous output (1s)",
+        "custom": "Custom"
+      }
+    },
+    "level_crossfade_lookahead": {
+      "label": "Lookahead buffer (seconds)",
+      "description": "Outgoing track tail window scanned to detect fade-outs and trim trailing silence."
+    },
+    "level_crossfade_trigger_db": {
+      "label": "Trigger threshold (dB)",
+      "description": "Outgoing level drop where the incoming track starts. Higher values (such as -9 dB) overlap earlier; lower values (such as -25 dB) wait longer so cold endings and quiet outros are not stepped on."
+    },
+    "level_crossfade_reference": {
+      "label": "Level reference",
+      "description": "How the trigger threshold is measured. Peak-relative adapts automatically to volume normalization and quieter acoustic tracks.",
+      "options": {
+        "peak_relative": "Peak-relative (adapts to track loudness)",
+        "absolute": "Absolute (relative to 0 dBFS)"
+      }
+    },
+    "level_crossfade_min_overlap": {
+      "label": "Minimum overlap floor (seconds)",
+      "description": "Minimum overlap duration between tracks (0.05 s lets cold endings finish cleanly without stepping on them)."
+    },
+    "level_crossfade_max_overlap": {
+      "label": "Maximum overlap cap (seconds)",
+      "description": "Maximum allowed overlap duration on long fade-outs (0 trims silence only with no overlap)."
+    },
+    "level_crossfade_fade_out_curve": {
+      "label": "Fade-out curve exponent",
+      "description": "Outgoing fade curve shape (1.0 is linear, 1.7 is a smooth radio ramp-down, 2.0 is a steeper duck)."
+    },
+    "level_crossfade_fade_in_pct": {
+      "label": "Incoming fade-in (% of overlap)",
+      "description": "0% starts the incoming track immediately at full volume; 100% fades in across the full overlap."
+    },
+    "level_crossfade_trim_fall_db": {
+      "label": "Trailing silence floor (dB)",
+      "description": "Trims outgoing trailing silence below this floor."
+    },
+    "level_crossfade_trim_rise_db": {
+      "label": "Leading silence floor (dB)",
+      "description": "Trims incoming leading silence below this floor while preserving sustained quiet intros."
+    },
+    "level_crossfade_smooth_ms": {
+      "label": "Silence trim smoothing (ms)",
+      "description": "Anti-click micro-ramp applied at leading and trailing silence cuts."
+    },
+    "level_crossfade_min_track_duration": {
+      "label": "Minimum track duration (seconds)",
+      "description": "Skip overlapping tracks shorter than this duration (0 applies to all tracks)."
     },
     "smart_shuffle_enabled": {
       "label": "Smart shuffle",

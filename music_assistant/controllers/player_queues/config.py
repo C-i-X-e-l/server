@@ -86,6 +86,36 @@ from music_assistant.controllers.player_queues.constants import (
     SMART_SHUFFLE_SONG_RECENCY_OPTIONS,
     ArtistOrder,
 )
+from music_assistant.controllers.streams.constants import (
+    CONF_LEVEL_CROSSFADE_FADE_IN_PCT,
+    CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+    CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+    CONF_LEVEL_CROSSFADE_MAX_OVERLAP,
+    CONF_LEVEL_CROSSFADE_MIN_OVERLAP,
+    CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+    CONF_LEVEL_CROSSFADE_PRESET,
+    CONF_LEVEL_CROSSFADE_REFERENCE,
+    CONF_LEVEL_CROSSFADE_SMOOTH_MS,
+    CONF_LEVEL_CROSSFADE_TRIGGER_DB,
+    CONF_LEVEL_CROSSFADE_TRIM_FALL_DB,
+    CONF_LEVEL_CROSSFADE_TRIM_RISE_DB,
+    DEFAULT_LEVEL_CROSSFADE_FADE_IN_PCT,
+    DEFAULT_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+    DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
+    DEFAULT_LEVEL_CROSSFADE_MAX_OVERLAP,
+    DEFAULT_LEVEL_CROSSFADE_MIN_OVERLAP,
+    DEFAULT_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+    DEFAULT_LEVEL_CROSSFADE_PRESET,
+    DEFAULT_LEVEL_CROSSFADE_REFERENCE,
+    DEFAULT_LEVEL_CROSSFADE_SMOOTH_MS,
+    DEFAULT_LEVEL_CROSSFADE_TRIGGER_DB,
+    DEFAULT_LEVEL_CROSSFADE_TRIM_FALL_DB,
+    DEFAULT_LEVEL_CROSSFADE_TRIM_RISE_DB,
+    LEVEL_CROSSFADE_PRESET_CUSTOM,
+)
+from music_assistant.controllers.streams.smart_fades.level_crossfade import (
+    LEVEL_CROSSFADE_PRESETS,
+)
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -404,11 +434,12 @@ def _autoplay_entries(
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
-    """Crossfade entries: the global on/off default, mode select and global-only duration."""
+    """Crossfade entries: the global on/off default, mode select and global-only tuning."""
     smart_fades_available = mass.streams.smart_fades_available
     mode_options = [
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE.value),
         ConfigValueOption(CrossfadeMode.SMART_CROSSFADE.value, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.LEVEL_CROSSFADE.value),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
@@ -440,9 +471,144 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
         ),
     ]
     if not per_queue:
-        # a numeric range can't carry a "global" option, so the duration is global-only
+        # numeric ranges can't carry a "global" option, so duration & level tuning are global-only
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)
+        entries.extend(_level_crossfade_entries())
     return entries
+
+
+def _level_crossfade_entries() -> list[ConfigEntry]:
+    """Global-only tuning entries shown when level-triggered crossfade mode is selected."""
+    preset_options = [
+        *[ConfigValueOption(slug) for slug in LEVEL_CROSSFADE_PRESETS],
+        ConfigValueOption(LEVEL_CROSSFADE_PRESET_CUSTOM),
+    ]
+    level_mode = CrossfadeMode.LEVEL_CROSSFADE.value
+    return [
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_PRESET,
+            type=ConfigEntryType.STRING,
+            options=preset_options,
+            default_value=DEFAULT_LEVEL_CROSSFADE_PRESET,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+            type=ConfigEntryType.INTEGER,
+            range=(3, 30),
+            default_value=DEFAULT_LEVEL_CROSSFADE_LOOKAHEAD,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_TRIGGER_DB,
+            type=ConfigEntryType.INTEGER,
+            range=(-48, -1),
+            default_value=DEFAULT_LEVEL_CROSSFADE_TRIGGER_DB,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_REFERENCE,
+            type=ConfigEntryType.STRING,
+            options=[
+                ConfigValueOption("peak_relative"),
+                ConfigValueOption("absolute"),
+            ],
+            default_value=DEFAULT_LEVEL_CROSSFADE_REFERENCE,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_MIN_OVERLAP,
+            type=ConfigEntryType.FLOAT,
+            range=(0, 5),
+            step=0.05,
+            default_value=DEFAULT_LEVEL_CROSSFADE_MIN_OVERLAP,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_MAX_OVERLAP,
+            type=ConfigEntryType.FLOAT,
+            range=(0, 30),
+            step=0.5,
+            default_value=DEFAULT_LEVEL_CROSSFADE_MAX_OVERLAP,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+            type=ConfigEntryType.FLOAT,
+            range=(1, 4),
+            step=0.1,
+            default_value=DEFAULT_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_FADE_IN_PCT,
+            type=ConfigEntryType.INTEGER,
+            range=(0, 100),
+            default_value=DEFAULT_LEVEL_CROSSFADE_FADE_IN_PCT,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_TRIM_FALL_DB,
+            type=ConfigEntryType.INTEGER,
+            range=(-60, -10),
+            default_value=DEFAULT_LEVEL_CROSSFADE_TRIM_FALL_DB,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_TRIM_RISE_DB,
+            type=ConfigEntryType.INTEGER,
+            range=(-50, -6),
+            default_value=DEFAULT_LEVEL_CROSSFADE_TRIM_RISE_DB,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_SMOOTH_MS,
+            type=ConfigEntryType.INTEGER,
+            range=(0, 100),
+            default_value=DEFAULT_LEVEL_CROSSFADE_SMOOTH_MS,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+        ConfigEntry(
+            key=CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+            type=ConfigEntryType.INTEGER,
+            range=(0, 120),
+            default_value=DEFAULT_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+            category=CATEGORY_CROSSFADE,
+            depends_on=CONF_CROSSFADE_MODE,
+            depends_on_value=level_mode,
+            advanced=True,
+        ),
+    ]
 
 
 def _volume_normalization_entry(*, per_queue: bool) -> ConfigEntry:

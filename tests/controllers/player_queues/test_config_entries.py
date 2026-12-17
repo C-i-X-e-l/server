@@ -60,6 +60,20 @@ from music_assistant.controllers.player_queues.constants import (
     PLAY_ACTION_PLAY_FROM_HERE,
     PLAY_ACTION_PLAY_TRACK,
 )
+from music_assistant.controllers.streams.constants import (
+    CONF_LEVEL_CROSSFADE_FADE_IN_PCT,
+    CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+    CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+    CONF_LEVEL_CROSSFADE_MAX_OVERLAP,
+    CONF_LEVEL_CROSSFADE_MIN_OVERLAP,
+    CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
+    CONF_LEVEL_CROSSFADE_PRESET,
+    CONF_LEVEL_CROSSFADE_REFERENCE,
+    CONF_LEVEL_CROSSFADE_SMOOTH_MS,
+    CONF_LEVEL_CROSSFADE_TRIGGER_DB,
+    CONF_LEVEL_CROSSFADE_TRIM_FALL_DB,
+    CONF_LEVEL_CROSSFADE_TRIM_RISE_DB,
+)
 from tests.common import set_music_source_access
 
 if TYPE_CHECKING:
@@ -229,6 +243,15 @@ def test_config_entries_fine_tuning_is_advanced() -> None:
         CONF_SMART_SHUFFLE_ARTIST_RECENCY,
         CONF_SMART_SHUFFLE_DUPLICATE_GAP,
         CONF_PAUSE_TIMEOUT,
+        CONF_LEVEL_CROSSFADE_REFERENCE,
+        CONF_LEVEL_CROSSFADE_MIN_OVERLAP,
+        CONF_LEVEL_CROSSFADE_MAX_OVERLAP,
+        CONF_LEVEL_CROSSFADE_FADE_OUT_CURVE,
+        CONF_LEVEL_CROSSFADE_FADE_IN_PCT,
+        CONF_LEVEL_CROSSFADE_TRIM_FALL_DB,
+        CONF_LEVEL_CROSSFADE_TRIM_RISE_DB,
+        CONF_LEVEL_CROSSFADE_SMOOTH_MS,
+        CONF_LEVEL_CROSSFADE_MIN_TRACK_DURATION,
     }
     queue = queue_config_entries(mass)
     assert {entry.key for entry in queue if entry.advanced} == set()
@@ -275,6 +298,26 @@ def test_queue_config_smart_crossfade_available() -> None:
         opt for opt in queue_crossfade.options if opt.value == CrossfadeMode.SMART_CROSSFADE.value
     )
     assert smart.disabled is False
+
+
+def test_queue_config_level_crossfade_available_without_smart_fades() -> None:
+    """Level-triggered crossfade stays selectable even when smart fades are unavailable."""
+    mass = _mass(similar_tracks=True, smart_fades=False)
+    core = _by_key(core_config_entries(mass))
+    queue_crossfade = _by_key(queue_config_entries(mass))[CONF_CROSSFADE_MODE]
+    for mode_entry in (core[CONF_CROSSFADE_MODE], queue_crossfade):
+        level_opt = next(
+            opt for opt in mode_entry.options if opt.value == CrossfadeMode.LEVEL_CROSSFADE.value
+        )
+        assert level_opt.disabled is False
+    for key in (
+        CONF_LEVEL_CROSSFADE_PRESET,
+        CONF_LEVEL_CROSSFADE_LOOKAHEAD,
+        CONF_LEVEL_CROSSFADE_TRIGGER_DB,
+    ):
+        assert core[key].depends_on == CONF_CROSSFADE_MODE
+        assert core[key].depends_on_value == CrossfadeMode.LEVEL_CROSSFADE.value
+        assert core[key].advanced is False
 
 
 @pytest.mark.parametrize("per_queue", [False, True], ids=["global", "queue"])
