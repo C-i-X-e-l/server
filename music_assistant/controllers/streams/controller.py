@@ -101,6 +101,7 @@ from music_assistant.controllers.streams.constants import (
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
     ICY_WRITE_SIZE,
+    LEVEL_CROSSFADE_LOOKAHEAD,
     NEXT_ITEM_LEAD_SECONDS,
     OUTCOME_ONLY_NORMALIZATION_MODES,
     STREAM_HEAD_START,
@@ -452,6 +453,8 @@ class StreamsController(CoreController):
         )
         if mode == CrossfadeMode.SMART_CROSSFADE and self.smart_fades_available:
             return CrossfadeMode.SMART_CROSSFADE
+        if mode == CrossfadeMode.LEVEL_CROSSFADE:
+            return CrossfadeMode.LEVEL_CROSSFADE
         return CrossfadeMode.STANDARD_CROSSFADE
 
     def source_normalizes_audio(self, streamdetails: StreamDetails) -> bool:
@@ -2762,6 +2765,8 @@ class StreamsController(CoreController):
             tail_ms = end_ms - (SMART_CROSSFADE_DURATION + 1) * 1000
             frames += SMART_FADE_STRETCH * output_format.sample_rate
             end_ms += SMART_FADE_STRETCH * 1000
+        elif mix_mode == CrossfadeMode.LEVEL_CROSSFADE:
+            tail_ms = end_ms - (LEVEL_CROSSFADE_LOOKAHEAD + 1) * 1000
         if mix_mode is None:
             return frames, None
         session_id = request.match_info["session_id"]
