@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1
+
+ARG BASE_IMAGE=ghcr.io/music-assistant/server:nightly
+FROM ${BASE_IMAGE}
+
+ARG MASS_VERSION=dev
+ARG MASS_REVISION=unknown
+
+LABEL org.opencontainers.image.title="Music Assistant Server (C-i-X-e-l fork)" \
+      org.opencontainers.image.description="Music Assistant server overlaid with level-triggered asymmetric crossfade from C-i-X-e-l forks (models, server, frontend)" \
+      org.opencontainers.image.source="https://github.com/C-i-X-e-l/server" \
+      org.opencontainers.image.version="${MASS_VERSION}" \
+      org.opencontainers.image.revision="${MASS_REVISION}"
+
+COPY dist_fork/*.whl /tmp/fork_wheels/
+
+RUN --mount=from=ghcr.io/astral-sh/uv:latest,source=/uv,target=/tmp/uv \
+    set -eu \
+    && SITE_PACKAGES="$("$VIRTUAL_ENV/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && mkdir -p /tmp/ma_preserve \
+    && if [ -d "${SITE_PACKAGES}/music_assistant/providers/airplay/bin" ]; then \
+         cp -a "${SITE_PACKAGES}/music_assistant/providers/airplay/bin" /tmp/ma_preserve/airplay_bin; \
+       fi \
+    && if [ -f "${SITE_PACKAGES}/music_assistant/helpers/app_secrets.json" ]; then \
+         cp -a "${SITE_PACKAGES}/music_assistant/helpers/app_secrets.json" /tmp/ma_preserve/app_secrets.json; \
+       fi \
+    && if [ -f "${SITE_PACKAGES}/music_assistant/catalog_new.json" ]; then \
+         cp -a "${SITE_PACKAGES}/music_assistant/catalog_new.json" /tmp/ma_preserve/catalog_new.json; \
+       fi \
+    && /tmp/uv pip install --python "$VIRTUAL_ENV/bin/python" --no-cache --no-deps --force-reinstall /tmp/fork_wheels/*.whl \
+    && if [ -d /tmp/ma_preserve/airplay_bin ]; then \
+         mkdir -p "${SITE_PACKAGES}/music_assistant/providers/airplay/bin"; \
+         cp -a /tmp/ma_preserve/airplay_bin/. "${SITE_PACKAGES}/music_assistant/providers/airplay/bin/"; \
+         chmod 755 "${SITE_PACKAGES}"/music_assistant/providers/airplay/bin/cliairplay-linux-*; \
+         "${SITE_PACKAGES}"/music_assistant/providers/airplay/bin/cliairplay-linux-* --check; \
+       fi \
+    && if [ -d "${SITE_PACKAGES}/music_assistant/providers/spotify/bin" ]; then \
+         chmod 755 "${SITE_PACKAGES}"/music_assistant/providers/spotify/bin/librespot-linux-*; \
+       fi \
+    && if [ -f /tmp/ma_preserve/app_secrets.json ]; then \
+         cp -a /tmp/ma_preserve/app_secrets.json "${SITE_PACKAGES}/music_assistant/helpers/app_secrets.json"; \
+         test -s "${SITE_PACKAGES}/music_assistant/helpers/app_secrets.json"; \
+       fi \
+    && if [ -f /tmp/ma_preserve/catalog_new.json ]; then \
+         cp -a /tmp/ma_preserve/catalog_new.json "${SITE_PACKAGES}/music_assistant/catalog_new.json"; \
+       fi \
+    && "$VIRTUAL_ENV/bin/python" -m compileall -q \
+         "${SITE_PACKAGES}/music_assistant_models" \
+         "${SITE_PACKAGES}/music_assistant" \
+         "${SITE_PACKAGES}/music_assistant_frontend" \
+    && "$VIRTUAL_ENV/bin/python" -c "\
+from music_assistant_models.enums import CrossfadeMode; \
+from music_assistant.controllers.streams.smart_fades.level_crossfade import LevelCrossFade; \
+import music_assistant_frontend; \
+assert CrossfadeMode.LEVEL_CROSSFADE.value == 'level_crossfade'; \
+assert (music_assistant_frontend.where() / 'index.html').is_file(); \
+print('Verified fork overlay:', CrossfadeMode.LEVEL_CROSSFADE, LevelCrossFade)" \
+    && chmod -R a+rX \
+         "${SITE_PACKAGES}/music_assistant_models" \
+         "${SITE_PACKAGES}/music_assistant" \
+         "${SITE_PACKAGES}/music_assistant_frontend" \
+    && rm -rf /tmp/fork_wheels /tmp/ma_preserve

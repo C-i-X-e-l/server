@@ -1,0 +1,201 @@
+name: Build & Publish Fork Docker Image
+
+on:
+  push:
+    branches:
+      - personal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_IMAGE: ghcr.io/music-assistant/server
+  FORK_IMAGE: ghcr.io/c-i-x-e-l/server
+  NODE_OPTIONS: --max_old_space_size=6144
+
+jobs:
+  build-wheels:
+    name: Test & Build Fork Wheels
+    if: github.repository == 'C-i-X-e-l/server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      base_digest: ${{ steps.nightly.outputs.digest }}
+      mass_version: ${{ steps.nightly.outputs.version }}
+    steps:
+      - name: Check out server fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: server
+
+      - name: Check out models fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: C-i-X-e-l/models
+          ref: feat/level-crossfade
+          path: models
+
+      - name: Check out frontend fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: C-i-X-e-l/frontend
+          ref: feat/level-crossfade
+          path: frontend
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Resolve upstream nightly base image
+        id: nightly
+        run: |
+          docker buildx imagetools inspect "$UPSTREAM_IMAGE:nightly" \
+            --format '{{json .Manifest}}' > "$RUNNER_TEMP/nightly-manifest.json"
+          digest=$(jq -r '.digest' "$RUNNER_TEMP/nightly-manifest.json")
+          amd64_digest=$(jq -r \
+            '.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest' \
+            "$RUNNER_TEMP/nightly-manifest.json")
+          version=$(docker buildx imagetools inspect "$UPSTREAM_IMAGE@$amd64_digest" \
+            --format '{{json .Image}}' | jq -r '.config.Labels["org.opencontainers.image.version"] // "2.12.0.dev0"')
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved $UPSTREAM_IMAGE:nightly -> $version ($digest)"
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Python build tools & test models
+        run: |
+          python -m pip install --upgrade pip build tomli-w pytest
+          python -m pip install -e ./models
+          pytest -o addopts="" models/tests/test_streamdetails.py -v
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 11.8.0
+
+      - name: Set up Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.x"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Test & build frontend bundle
+        working-directory: frontend
+        env:
+          CI: true
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test:run tests/composables/useAudioProcessingDetails.test.ts
+          pnpm build
+
+      - name: Stamp versions & build pure-Python wheels
+        env:
+          MASS_VERSION: ${{ steps.nightly.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+          import tomli_w
+
+          server_toml = Path("server/pyproject.toml")
+          server_cfg = tomllib.loads(server_toml.read_text(encoding="utf-8"))
+          deps = server_cfg["project"]["dependencies"]
+
+          models_ver = "1.1.0"
+          frontend_ver = "2.17.0"
+          for dep in deps:
+              if m := re.match(r"music-assistant-models==([0-9.]+)", dep):
+                  models_ver = m.group(1)
+              if m := re.search(r"music_assistant_frontend-([0-9.]+)-", dep):
+                  frontend_ver = m.group(1)
+
+          stamps = [
+              (Path("models/pyproject.toml"), f"{models_ver}.post1"),
+              (Path("frontend/pyproject.toml"), f"{frontend_ver}.post1"),
+              (server_toml, os.environ["MASS_VERSION"]),
+          ]
+          for path, ver in stamps:
+              data = tomllib.loads(path.read_text(encoding="utf-8"))
+              data["project"]["version"] = ver
+              path.write_bytes(tomli_w.dumps(data).encode("utf-8"))
+              print(f"Stamped {path} -> {ver}")
+          PY
+
+          mkdir -p dist_fork
+          python -m build --wheel --outdir "$GITHUB_WORKSPACE/dist_fork" models
+          python -m build --wheel --outdir "$GITHUB_WORKSPACE/dist_fork" frontend
+          python -m build --wheel --outdir "$GITHUB_WORKSPACE/dist_fork" server
+          ls -lh dist_fork/
+
+          # Verify frontend wheel ships index.html
+          FE_WHL=$(ls dist_fork/music_assistant_frontend-*.whl)
+          unzip -Z1 "$FE_WHL" | grep -Fqx "music_assistant_frontend/index.html"
+
+      - name: Upload built wheels
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-wheels
+          path: dist_fork/*.whl
+          retention-days: 1
+
+  docker:
+    name: Build & Push GHCR Image
+    needs: build-wheels
+    if: github.repository == 'C-i-X-e-l/server'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out server fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download built wheels
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-wheels
+          path: dist_fork
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch fork image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.fork
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            BASE_IMAGE=${{ env.UPSTREAM_IMAGE }}@${{ needs.build-wheels.outputs.base_digest }}
+            MASS_VERSION=${{ needs.build-wheels.outputs.mass_version }}
+            MASS_REVISION=${{ github.sha }}
+          tags: |
+            ${{ env.FORK_IMAGE }}:latest
+            ${{ env.FORK_IMAGE }}:level-crossfade
