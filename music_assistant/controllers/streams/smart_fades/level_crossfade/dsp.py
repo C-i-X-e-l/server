@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import sys
 from typing import TYPE_CHECKING, Final
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 from music_assistant.controllers.streams.smart_fades.level_crossfade.config import (
     LevelCrossfadeConfig,
     LevelTransitionPlan,
+    TailLift,
 )
 
 if TYPE_CHECKING:
@@ -35,6 +37,65 @@ SMOOTH_MS: Final[float] = 20.0
 # piano, ambient pad) and stop trimming leading silence there.
 _INTRO_GUARD_FLOOR_DB: Final[float] = -50.0
 _INTRO_GUARD_MIN_MS: Final[float] = 250.0
+
+# Whole-track loudness meter geometry: measures 100 ms blocks while a track plays so a
+# 30-45 s recorded fade-out still measures its drop against the body of the song rather
+# than only the already-faded last 20 s tail.
+TRACK_METER_BLOCK_SEC: Final[float] = 0.1
+TRACK_METER_MIN_HEARD_SEC: Final[float] = 5.0
+TRACK_METER_AUDIBLE_FLOOR_DB: Final[float] = -60.0
+TRACK_METER_PERCENTILE: Final[float] = 65.0
+
+# Quiet-intro tuck under cold endings: when the outgoing song stops hard and the incoming
+# song opens more than 20 dB below normal level, start the incoming opening underneath
+# the full-volume outgoing ending (up to 6 s) to eliminate dead energy holes.
+QUIET_OPENING_DROP_DB: Final[float] = 20.0
+MAX_INTRO_TUCK_SEC: Final[float] = 6.0
+
+# Musical ending refinements applied on top of the sliding RMS envelope:
+# 1. Cold-stop echo guard: let a short <= 0.5 s snare/reverb echo clear on abrupt stops.
+_COLD_ENDING_WINDOW_SEC: Final[float] = 1.0
+_ECHO_DROP_DB: Final[float] = 20.0
+_MAX_ECHO_HOLD_SEC: Final[float] = 0.5
+
+# 2. Ringing final chord lead-in: when the last <= 5 s smoothly decays from -5 dB with
+#    no new note attacks (< 3 dB rise), allow up to 0.85 s earlier entry.
+_RING_DROP_DB: Final[float] = 5.0
+_RING_MAX_SEC: Final[float] = 5.0
+_RING_LEAD_SEC: Final[float] = 0.85
+_NEW_NOTE_RISE_DB: Final[float] = 3.0
+
+# 3. Standalone closing hit (e.g. final gong): protect 3.5-6.0 s of ring-out and optionally
+#    apply a smooth peak-safe gain lift (up to +8 dB, strictly under -1 dBFS).
+_HIT_RISE_DB: Final[float] = 15.0
+_HIT_FLOOR_REL_DB: Final[float] = -30.0
+_HIT_RING_MIN_SEC: Final[float] = 3.5
+_HIT_RING_MAX_SEC: Final[float] = 6.0
+_HIT_MAX_FADE_SEC: Final[float] = 4.0
+_HIT_MAX_LIFT_DB: Final[float] = 8.0
+_HIT_MIN_LIFT_DB: Final[float] = 1.0
+_HIT_LIFT_DB_PER_SEC: Final[float] = 1.0
+_HIT_PEAK_CEILING_DB: Final[float] = -1.0
+
+# 4. Opportunistic vocal-phrase guard: when Smart Fades vocal probabilities are already
+#    present in the database, wait up to 2.0 s for an active vocal phrase at the cue point
+#    to finish (both on abrupt endings and audible fade-outs).
+_VOCAL_PROB_THRESHOLD: Final[float] = 0.5
+_MAX_VOCAL_HOLD_SEC: Final[float] = 2.0
+_VOCAL_AUDIBLE_REL_DB: Final[float] = -35.0
+_VOCAL_AUDIBLE_ABS_DB: Final[float] = -55.0
+
+# 5. Pure-NumPy phrase resurgence hysteresis: when waiting for a deep fade-out
+#    (trigger <= -15 dB), if an audible syllable or closing phrase dips briefly and then
+#    surges back up by >= 3 dB to within 3 dB of the trigger inside 2.0 s, hold the cue
+#    past that burst so a knife-edge level threshold does not clip a final sung word.
+_PHRASE_GUARD_MAX_TRIGGER_DB: Final[float] = -15.0
+_PHRASE_GUARD_WINDOW_SEC: Final[float] = 2.0
+_PHRASE_GUARD_MARGIN_DB: Final[float] = 3.0
+_PHRASE_GUARD_RISE_DB: Final[float] = 3.0
+_PHRASE_GUARD_RELEASE_DROP_DB: Final[float] = 5.0
+_PHRASE_GUARD_DIP_MIN_SEC: Final[float] = 0.05
+_PHRASE_GUARD_DIP_MAX_SEC: Final[float] = 0.50
 
 # Transparent soft-clipper parameters keeping summed overlap peaks below full scale.
 SOFT_LIMIT_KNEE: Final[float] = 0.95
@@ -287,7 +348,206 @@ def analyze_incoming_head(
     return cut_frame / sample_rate, head_peak_db
 
 
-def plan_transition(
+class TrackLevelMeter:
+    """
+    Lightweight streaming RMS loudness tracker for a playing track.
+
+    Accumulates 100 ms block power measurements across the entire song so a track with a
+    long fade-out (longer than the 20 s tail buffer) still computes its trigger level
+    relative to the full body of the song rather than only the already-faded tail.
+    """
+
+    def __init__(self, fmt_token: str, sample_rate: int, channels: int) -> None:
+        """
+        Initialize a streaming track loudness meter.
+
+        :param fmt_token: Normalized PCM format token (e.g. ``pcm_f32le``).
+        :param sample_rate: Sample rate in Hz.
+        :param channels: Channel count of the interleaved PCM stream.
+        """
+        self._fmt_token = fmt_token
+        self._channels = max(1, int(channels))
+        self._block_frames = max(1, round(sample_rate * TRACK_METER_BLOCK_SEC))
+        self._block_bytes = self._block_frames * self._channels * pcm_bytes_per_sample(fmt_token)
+        self._pending = bytearray()
+        self._block_levels_db: list[float] = []
+
+    def add(self, chunk: bytes) -> None:
+        """Measure complete 100 ms blocks synchronously from a raw PCM chunk."""
+        if not chunk:
+            return
+        self._pending.extend(chunk)
+        usable = (len(self._pending) // self._block_bytes) * self._block_bytes
+        if usable == 0:
+            return
+        payload = bytes(self._pending[:usable])
+        del self._pending[:usable]
+        self._block_levels_db.extend(
+            _measure_block_levels_db(payload, self._fmt_token, self._channels, self._block_frames)
+        )
+
+    async def add_async(self, chunk: bytes) -> None:
+        """Measure complete 100 ms blocks off the asyncio event loop."""
+        if not chunk:
+            return
+        self._pending.extend(chunk)
+        usable = (len(self._pending) // self._block_bytes) * self._block_bytes
+        if usable == 0:
+            return
+        payload = bytes(self._pending[:usable])
+        del self._pending[:usable]
+        levels = await asyncio.to_thread(
+            _measure_block_levels_db,
+            payload,
+            self._fmt_token,
+            self._channels,
+            self._block_frames,
+        )
+        self._block_levels_db.extend(levels)
+
+    @property
+    def heard_seconds(self) -> float:
+        """Return total audio duration accumulated in seconds."""
+        return len(self._block_levels_db) * TRACK_METER_BLOCK_SEC
+
+    @property
+    def usual_level_db(self) -> float | None:
+        """Return representative song-body RMS loudness in dBFS, or ``None`` if too short."""
+        import numpy as np  # noqa: PLC0415
+
+        if self.heard_seconds < TRACK_METER_MIN_HEARD_SEC:
+            return None
+        arr = np.asarray(self._block_levels_db, dtype=np.float64)
+        audible = arr[arr >= TRACK_METER_AUDIBLE_FLOOR_DB]
+        if audible.size < max(1, round(TRACK_METER_MIN_HEARD_SEC / TRACK_METER_BLOCK_SEC / 2)):
+            return None
+        return float(np.percentile(audible, TRACK_METER_PERCENTILE))
+
+
+def calibrate_stored_usual_level(
+    stored_rms_energy: list[float],
+    track_duration: float,
+    tail_rms_db: npt.NDArray[np.float64],
+    tail_times: npt.NDArray[np.float64],
+    tail_duration: float,
+) -> float | None:
+    """
+    Calibrate a stored whole-track RMS curve onto the live PCM scale of the outgoing tail.
+
+    Stored analysis rows from Smart Fades can sit on a different loudness scale than
+    ReplayGain/EBU-R128 normalized playback audio. Comparing overlapping bins in the tail
+    recovers the exact dB offset between the two so the song's body percentile aligns with
+    the live tail envelope.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    if not stored_rms_energy or track_duration <= 0.0 or tail_rms_db.size == 0:
+        return None
+    stored_arr = np.asarray(stored_rms_energy, dtype=np.float64)
+    if stored_arr.size < 10 or not np.isfinite(stored_arr).all() or (stored_arr < 0.0).any():
+        return None
+
+    stored_db = 20.0 * np.log10(np.maximum(stored_arr, 1e-6))
+    bin_dur = track_duration / float(stored_db.size)
+    tail_start = track_duration - tail_duration
+    tail_power = np.power(10.0, tail_rms_db / 10.0)
+
+    offsets: list[tuple[float, float]] = []
+    first_bin = max(0, int(tail_start / bin_dur) + 2)
+    for idx in range(first_bin, stored_db.size - 1):
+        left = idx * bin_dur - tail_start
+        mask = (tail_times >= left) & (tail_times <= left + bin_dur + (ENVELOPE_HOP_MS / 1000.0))
+        if mask.any():
+            live_db = 10.0 * math.log10(max(float(tail_power[mask].mean()), _MIN_LINEAR))
+            offsets.append((float(stored_db[idx]), live_db - float(stored_db[idx])))
+    if len(offsets) < 10:
+        return None
+
+    # Use the loudest third of overlapping bins so quiet noise-floor bins never skew the offset.
+    loudest = sorted(offsets)[-max(10, len(offsets) // 3) :]
+    median_offset = float(np.median([off for _, off in loudest]))
+    audible_stored = stored_db[stored_db >= float(np.max(stored_db)) - 45.0]
+    if audible_stored.size == 0:
+        return None
+    return float(np.percentile(audible_stored, TRACK_METER_PERCENTILE)) + median_offset
+
+
+def measure_quiet_opening_seconds(
+    head_samples: npt.NDArray[np.float32],
+    sample_rate: int,
+    trim_seconds: float,
+    reference_db: float,
+) -> float:
+    """
+    Return how long the trimmed incoming opening stays more than 20 dB below ``reference_db``.
+
+    Comparing against ``reference_db`` (the outgoing song's usual loudness on normalized
+    playback, or the incoming head's own peak when louder) keeps long ambient intros like
+    U2's organ swell accurately classified even when only the first few seconds are buffered.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    if head_samples.shape[0] == 0 or sample_rate <= 0 or not math.isfinite(reference_db):
+        return 0.0
+
+    trim_frames = min(head_samples.shape[0], max(0, round(trim_seconds * sample_rate)))
+    trimmed = head_samples[trim_frames:]
+    if trimmed.shape[0] == 0:
+        return 0.0
+
+    win_frames = max(1, round(sample_rate * 0.050))
+    hop_frames = max(1, round(sample_rate * (ENVELOPE_HOP_MS / 1000.0)))
+    rms, centers = _windowed_rms(trimmed, win_frames, hop_frames)
+    if rms.size == 0:
+        return 0.0
+
+    rms_db = 20.0 * np.log10(np.maximum(rms.astype(np.float64), _MIN_LINEAR))
+    # Cap reference above the incoming prefix's own 65th percentile so loud intros never tuck.
+    effective_ref = max(reference_db, float(np.percentile(rms_db, TRACK_METER_PERCENTILE)))
+    audible_thresh = effective_ref - QUIET_OPENING_DROP_DB
+    above = np.flatnonzero(rms_db >= audible_thresh)
+    if above.size == 0:
+        opening_sec = trimmed.shape[0] / float(sample_rate)
+    else:
+        first_loud_frame = max(0, int(centers[int(above[0])]) - (win_frames // 2))
+        opening_sec = first_loud_frame / float(sample_rate)
+    return min(max(0.0, opening_sec), MAX_INTRO_TUCK_SEC)
+
+
+def apply_tail_lift_gain(
+    samples: npt.NDArray[np.float32],
+    tail_lift: TailLift,
+    slice_start_frame: int,
+    *,
+    in_place: bool = False,
+) -> npt.NDArray[np.float32]:
+    """
+    Apply a smooth linear-dB ``TailLift`` ramp to a slice of outgoing tail audio.
+
+    :param samples: Float32 audio slice of shape ``(frames, channels)``.
+    :param tail_lift: Planned gain ramp coordinates relative to the start of the tail buffer.
+    :param slice_start_frame: Frame index of ``samples[0]`` within the full tail buffer.
+    :param in_place: Mutate ``samples`` in place when ``True``.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    n_frames = int(samples.shape[0])
+    if n_frames == 0 or tail_lift.gain_db <= 0.0:
+        return samples
+    slice_end = slice_start_frame + n_frames
+    if slice_end <= tail_lift.start_frame:
+        return samples
+
+    out = samples if in_place else samples.copy()
+    frame_idx = np.arange(slice_start_frame, slice_end, dtype=np.float64)
+    ramp_len = max(1, tail_lift.end_frame - tail_lift.start_frame)
+    progress = np.clip((frame_idx - tail_lift.start_frame) / float(ramp_len), 0.0, 1.0)
+    gain = np.power(10.0, (tail_lift.gain_db * progress) / 20.0).astype(np.float32)
+    out *= gain[:, np.newaxis]
+    return out
+
+
+def plan_transition(  # noqa: PLR0913
     tail_samples: npt.NDArray[np.float32],
     sample_rate: int,
     cfg: LevelCrossfadeConfig,
@@ -297,6 +557,11 @@ def plan_transition(
     in_peak_db: float = 0.0,
     out_track_duration_sec: float | None = None,
     in_track_duration_sec: float | None = None,
+    track_usual_db: float | None = None,
+    stored_rms_energy: list[float] | None = None,
+    stored_track_duration: float | None = None,
+    vocal_probabilities: tuple[list[float], float] | None = None,
+    in_quiet_opening_seconds: float = 0.0,
 ) -> LevelTransitionPlan:
     """
     Compute level-triggered transition cue points for one track boundary.
@@ -309,7 +574,17 @@ def plan_transition(
     :param in_peak_db: Peak level of the inspected incoming prefix in dBFS.
     :param out_track_duration_sec: Full outgoing track duration in seconds, if known.
     :param in_track_duration_sec: Full incoming track duration in seconds, if known.
+    :param track_usual_db: Whole-track usual RMS loudness in dBFS from ``TrackLevelMeter``.
+    :param stored_rms_energy: Optional stored whole-track RMS bins from audio analysis.
+    :param stored_track_duration: Duration in seconds matching ``stored_rms_energy`` and
+        ``vocal_probabilities``.
+    :param vocal_probabilities: Optional ``(probabilities, frame_duration_sec)`` tuple from
+        Smart Fades vocal analysis for opportunistic phrase protection.
+    :param in_quiet_opening_seconds: Duration in seconds that the incoming track remains
+        near-silent after leading silence trim (tucked under cold endings when > 0).
     """
+    import numpy as np  # noqa: PLC0415
+
     total_out = tail_samples.shape[0]
     usable_out = detect_trailing_silence_cut(tail_samples, sample_rate)
     trailing_silence = total_out - usable_out
@@ -347,28 +622,126 @@ def plan_transition(
             in_peak_db=in_peak_db,
         )
 
-    # Measure `trigger_db` relative to this song's tail loudness so loud pop songs and
-    # quiet acoustic/normalized tracks trigger at the same musical drop-off point.
-    tail_ref_db = _compute_tail_reference_db(rms)
+    rms_db = 20.0 * np.log10(np.maximum(rms.astype(np.float64), _MIN_LINEAR))
+    times = centers.astype(np.float64) / float(sample_rate)
+    tail_duration = total_out / float(sample_rate)
+
+    # Upgrade 1: Prefer a whole-track loudness reference (calibrated stored analysis or
+    # live TrackLevelMeter) when it is louder than the 20 s tail, so long 30-45 s fade-outs
+    # still measure their drop against the real body of the song.
+    tail_only_ref_db = _compute_tail_reference_db(rms)
+    whole_track_db: float | None = None
+    if stored_rms_energy and stored_track_duration:
+        whole_track_db = calibrate_stored_usual_level(
+            stored_rms_energy, stored_track_duration, rms_db, times, tail_duration
+        )
+    if whole_track_db is None and track_usual_db is not None and math.isfinite(track_usual_db):
+        whole_track_db = track_usual_db
+    tail_ref_db = (
+        max(tail_only_ref_db, whole_track_db) if whole_track_db is not None else tail_only_ref_db
+    )
+
     effective_floor_db = max(-64.0, min(TRIM_FALL_DB, tail_ref_db + TRIM_FALL_DB))
     effective_trigger_db = max(effective_floor_db, tail_ref_db + cfg.trigger_db)
 
-    # Find the last moment the outgoing track stays louder than the trigger threshold;
-    # everything from that cue point to the trimmed end becomes the overlap window,
-    # clamped to [min_overlap, max_overlap] and the audio actually available on both sides.
+    # Base level cue: the last moment the outgoing track stays louder than the trigger.
     cue_frame = _find_level_cue_frame(
         rms, centers, win_frames, usable_out, db_to_linear(effective_trigger_db)
     )
-    raw_overlap = usable_out - cue_frame
+
+    avail_in = max(0, max_fade_in_frames - fadein_trim_frames)
     min_ov = round(cfg.min_overlap_sec * sample_rate)
     max_ov = round(cfg.max_overlap_sec * sample_rate)
-    avail_in = max(0, max_fade_in_frames - fadein_trim_frames)
+    tail_lift: TailLift | None = None
+
+    # Upgrade 4a: Detect a lone closing hit (such as a final gong) in a quiet tail, protect
+    # its ring-out window, and optionally lift the quiet lead-in without clipping peaks.
+    closing_hit = _detect_closing_hit(
+        tail_samples[:usable_out], sample_rate, tail_ref_db, usable_out
+    )
+    if closing_hit is not None:
+        cue_frame, hit_fade_frames, tail_lift = closing_hit
+        overlap_frames = max(0, min(hit_fade_frames, max_ov, usable_out - cue_frame, avail_in))
+        return LevelTransitionPlan(
+            sample_rate=sample_rate,
+            total_out_frames=total_out,
+            pre_frames=usable_out - overlap_frames,
+            overlap_frames=overlap_frames,
+            usable_out_frames=usable_out,
+            trailing_silence_frames=trailing_silence,
+            fadein_trim_frames=fadein_trim_frames,
+            tail_ref_db=tail_ref_db,
+            effective_trigger_db=effective_trigger_db,
+            in_peak_db=in_peak_db,
+            short_track_bypass=False,
+            fadeout_delay_frames=0,
+            tail_lift=tail_lift,
+        )
+
+    # Upgrade 4b: If the final seconds are a clean decaying chord with no new note attacks,
+    # nudge the cue slightly earlier so long sustained rings do not drag.
+    cue_frame = _apply_ringing_chord_lead(
+        rms_db, times, sample_rate, tail_ref_db, cue_frame, usable_out
+    )
+
+    # Upgrade 4c: On an abrupt cold ending, wait up to 0.5 s for a brief snare/reverb echo
+    # to decay below -20 dB so the incoming attack does not clip the reverb snap.
+    cue_frame = _apply_cold_stop_echo_guard(
+        rms_db, times, sample_rate, tail_ref_db, cue_frame, usable_out
+    )
+
+    # Pure-NumPy phrase resurgence hysteresis: on deep fade-outs (radio/gentle presets),
+    # hold past a final word or melodic phrase that rises back just under the trigger.
+    if cfg.trigger_db <= _PHRASE_GUARD_MAX_TRIGGER_DB:
+        cue_frame = _apply_phrase_resurgence_guard(
+            rms_db, times, sample_rate, effective_trigger_db, cue_frame, usable_out
+        )
+
+    # Upgrade 2: Opportunistic vocal-phrase guard (both abrupt stops and audible fade-outs)
+    # when Smart Fades vocal probabilities are already stored for the outgoing track.
+    if vocal_probabilities is not None and stored_track_duration:
+        cue_frame = _apply_vocal_phrase_guard(
+            vocal_probabilities=vocal_probabilities,
+            track_duration=stored_track_duration,
+            tail_duration=tail_duration,
+            rms_db=rms_db,
+            times=times,
+            tail_ref_db=tail_ref_db,
+            cue_frame=cue_frame,
+            usable_out=usable_out,
+            sample_rate=sample_rate,
+        )
+
+    raw_overlap = max(0, usable_out - cue_frame)
     overlap_frames = max(0, min(max(min_ov, raw_overlap), max_ov, usable_out, avail_in))
+    pre_frames = usable_out - overlap_frames
+
+    # Upgrade 3: When Track A stops cold (<= 1.0 s overlap) and Track B opens near-silent
+    # in radio/asymmetric mode (0% fade-in), tuck Track B's quiet opening underneath Track A's
+    # full-volume ending (`fadeout_delay_frames`) so there is no dead gap between songs.
+    fadeout_delay_frames = 0
+    is_cold_ending = (overlap_frames / float(sample_rate)) <= _COLD_ENDING_WINDOW_SEC
+    if (
+        is_cold_ending
+        and in_quiet_opening_seconds > 0.05
+        and cfg.fade_in_time_pct <= 0.0
+        and avail_in > overlap_frames
+    ):
+        max_tuck = min(
+            round(min(in_quiet_opening_seconds, MAX_INTRO_TUCK_SEC) * sample_rate),
+            pre_frames,
+            max(0, avail_in - overlap_frames),
+            max(0, max_ov - overlap_frames),
+        )
+        if max_tuck > 0:
+            fadeout_delay_frames = max_tuck
+            pre_frames -= max_tuck
+            overlap_frames += max_tuck
 
     return LevelTransitionPlan(
         sample_rate=sample_rate,
         total_out_frames=total_out,
-        pre_frames=usable_out - overlap_frames,
+        pre_frames=pre_frames,
         overlap_frames=overlap_frames,
         usable_out_frames=usable_out,
         trailing_silence_frames=trailing_silence,
@@ -377,6 +750,8 @@ def plan_transition(
         effective_trigger_db=effective_trigger_db,
         in_peak_db=in_peak_db,
         short_track_bypass=False,
+        fadeout_delay_frames=fadeout_delay_frames,
+        tail_lift=None,
     )
 
 
@@ -691,3 +1066,288 @@ def _first_sustained_frame(
         if run >= need:
             return (idx - need + 1) * block
     return None
+
+
+def _measure_block_levels_db(
+    raw_bytes: bytes,
+    fmt_token: str,
+    channels: int,
+    block_frames: int,
+) -> list[float]:
+    """Decode complete 100 ms blocks and return per-block RMS levels in dBFS."""
+    import numpy as np  # noqa: PLC0415
+
+    samples = decode_pcm(raw_bytes, fmt_token, channels, copy=False)
+    n_blocks = int(samples.shape[0]) // block_frames
+    if n_blocks == 0:
+        return []
+    blocks = samples[: n_blocks * block_frames].reshape(n_blocks, block_frames * channels)
+    power = np.mean(np.square(blocks, dtype=np.float64), axis=1)
+    levels = 10.0 * np.log10(np.maximum(power, _MIN_LINEAR))
+    return [float(val) for val in levels.tolist()]
+
+
+def _last_time_above(
+    rms_db: npt.NDArray[np.float64],
+    times: npt.NDArray[np.float64],
+    threshold_db: float,
+) -> float:
+    """Return the last timestamp where ``rms_db`` exceeds ``threshold_db``, or ``0.0``."""
+    import numpy as np  # noqa: PLC0415
+
+    above = np.flatnonzero(rms_db > threshold_db)
+    return float(times[int(above[-1])]) if above.size else 0.0
+
+
+def _detect_closing_hit(
+    usable_tail: npt.NDArray[np.float32],
+    sample_rate: int,
+    ref_db: float,
+    usable_out: int,
+) -> tuple[int, int, TailLift | None] | None:
+    """
+    Detect an isolated late hit (such as a closing gong) in an otherwise quiet ending.
+
+    Returns ``(cue_frame, fade_frames, tail_lift)`` when found, or ``None``.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    win = max(1, round(sample_rate * 0.050))
+    hop = max(1, round(sample_rate * (ENVELOPE_HOP_MS / 1000.0)))
+    rms, centers = _windowed_rms(usable_tail, win, hop)
+    if rms.size < 140:
+        return None
+
+    times = centers.astype(np.float64) / float(sample_rate)
+    rel_db = 20.0 * np.log10(np.maximum(rms.astype(np.float64), _MIN_LINEAR)) - ref_db
+    usable_sec = usable_out / float(sample_rate)
+
+    drop_sec = _last_time_above(rel_db, times, -9.0)
+    earliest = drop_sec + 1.0
+    latest = usable_sec - 1.0
+    if earliest >= latest:
+        return None
+
+    # Find sharp onset steps (> 3 dB over 50 ms) that rise >= 15 dB over the preceding
+    # quiet floor and still ring above -30 dB relative to song body 0.3-0.8 s later.
+    steps = rel_db[5:] - rel_db[:-5]
+    candidates: list[tuple[float, float, float]] = []
+    for idx in np.flatnonzero(steps > 3.0):
+        i = int(idx)
+        if i < 50 or i + 80 >= rel_db.size:
+            continue
+        if not (earliest <= times[i] <= latest):
+            continue
+        nearby = steps[max(0, i - 20) : min(steps.size, i + 21)]
+        if steps[i] < float(nearby.max()):
+            continue
+        peak_i = i + int(np.argmax(rel_db[i : min(rel_db.size, i + 35)]))
+        if peak_i + 80 > rel_db.size:
+            continue
+        rise = float(rel_db[peak_i] - np.median(rel_db[i - 50 : i - 8]))
+        rings = float(np.median(rel_db[peak_i + 30 : peak_i + 80])) > _HIT_FLOOR_REL_DB
+        candidates.append((float(times[i]), float(rel_db[peak_i]), rise if rings else 0.0))
+
+    big = [hit for hit in candidates if hit[2] >= _HIT_RISE_DB]
+    if not big:
+        return None
+    when, level_rel, _ = big[-1]
+    # Reject if music resumes after the hit or if this is part of a repeating drum pattern.
+    if any(t > when + 0.4 and lvl > level_rel - 6.0 for t, lvl, _ in candidates):
+        return None
+    if any(t < when - 0.4 and lvl > level_rel - 6.0 for t, lvl, _ in big):
+        return None
+
+    rung_out = _last_time_above(rel_db, times, level_rel - 9.0)
+    cue_sec = min(max(rung_out, when + _HIT_RING_MIN_SEC), when + _HIT_RING_MAX_SEC, usable_sec)
+    fade_sec = min(max(usable_sec - cue_sec, 0.05), _HIT_MAX_FADE_SEC)
+
+    drop_frame = min(usable_out, max(0, round(drop_sec * sample_rate)))
+    tail_after_drop = usable_tail[drop_frame:]
+    peak_after_drop = _array_peak(tail_after_drop)
+    lift: TailLift | None = None
+    if peak_after_drop > _MIN_LINEAR:
+        gain_db = min(
+            _HIT_MAX_LIFT_DB,
+            -level_rel - 6.0,
+            max(0.0, when - drop_sec) * _HIT_LIFT_DB_PER_SEC,
+            _HIT_PEAK_CEILING_DB - linear_to_db(peak_after_drop),
+        )
+        end_frame = min(usable_out, max(drop_frame, round((when - 0.3) * sample_rate)))
+        if gain_db >= _HIT_MIN_LIFT_DB and end_frame > drop_frame:
+            lift = TailLift(start_frame=drop_frame, end_frame=end_frame, gain_db=float(gain_db))
+
+    cue_frame = min(usable_out, max(0, round(cue_sec * sample_rate)))
+    fade_frames = max(0, round(fade_sec * sample_rate))
+    return cue_frame, fade_frames, lift
+
+
+def _apply_ringing_chord_lead(
+    rms_db: npt.NDArray[np.float64],
+    times: npt.NDArray[np.float64],
+    sample_rate: int,
+    ref_db: float,
+    cue_frame: int,
+    usable_out: int,
+) -> int:
+    """Move ``cue_frame`` slightly earlier when the final seconds are a clean decaying chord."""
+    import numpy as np  # noqa: PLC0415
+
+    cue_sec = cue_frame / float(sample_rate)
+    ring_start = _last_time_above(rms_db, times, ref_db - _RING_DROP_DB)
+    ring_mask = (times > ring_start) & (times <= cue_sec)
+    ring_dur = float(ring_mask.sum()) * (ENVELOPE_HOP_MS / 1000.0)
+    if not (0.2 <= ring_dur <= _RING_MAX_SEC):
+        return cue_frame
+
+    # Smooth power over 100 ms so guitar vibrato or distortion beating is not read as a new note.
+    power = np.power(10.0, rms_db / 10.0)
+    smoothed_db = 10.0 * np.log10(
+        np.maximum(
+            np.convolve(power, np.ones(10, dtype=np.float64) / 10.0, mode="same"), _MIN_LINEAR
+        )
+    )
+    indices = np.flatnonzero(ring_mask)
+    prev = np.maximum(indices - 10, 0)
+    if float((smoothed_db[indices] - smoothed_db[prev]).max()) >= _NEW_NOTE_RISE_DB:
+        return cue_frame
+
+    new_sec = max(float(times[int(indices[0])]), cue_sec - _RING_LEAD_SEC)
+    return min(usable_out, max(0, round(new_sec * sample_rate)))
+
+
+def _apply_cold_stop_echo_guard(
+    rms_db: npt.NDArray[np.float64],
+    times: npt.NDArray[np.float64],
+    sample_rate: int,
+    ref_db: float,
+    cue_frame: int,
+    usable_out: int,
+) -> int:
+    """Wait up to 0.5 s for a short reverb/cymbal echo to decay on an abrupt cold ending."""
+    cue_sec = cue_frame / float(sample_rate)
+    usable_sec = usable_out / float(sample_rate)
+    if usable_sec - cue_sec > _COLD_ENDING_WINDOW_SEC:
+        return cue_frame
+    faded_sec = _last_time_above(rms_db, times, ref_db - _ECHO_DROP_DB)
+    if 0.0 < faded_sec - cue_sec <= _MAX_ECHO_HOLD_SEC:
+        return min(usable_out, round(faded_sec * sample_rate))
+    return cue_frame
+
+
+def _apply_phrase_resurgence_guard(
+    rms_db: npt.NDArray[np.float64],
+    times: npt.NDArray[np.float64],
+    sample_rate: int,
+    effective_trigger_db: float,
+    cue_frame: int,
+    usable_out: int,
+) -> int:
+    """
+    Hold ``cue_frame`` past a final syllable or phrase surging right under the trigger level.
+
+    A single hard level threshold can split a fading vocal line if a breath dips below
+    ``effective_trigger_db`` and the final word peaks 1-2 dB shy of the threshold. Checking
+    the next 2.0 s for a >= 3 dB resurgence that stays within 3 dB of the trigger protects
+    quiet closing words without delaying smooth monotonic fade-outs or cold stops.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    cue_sec = cue_frame / float(sample_rate)
+    max_sec = cue_sec + _PHRASE_GUARD_WINDOW_SEC
+    idxs = np.flatnonzero((times >= cue_sec) & (times <= max_sec))
+    if idxs.size == 0:
+        return cue_frame
+
+    floor_db = max(effective_trigger_db - _PHRASE_GUARD_MARGIN_DB, _VOCAL_AUDIBLE_ABS_DB)
+    hop_sec = ENVELOPE_HOP_MS / 1000.0
+    dip_min_hops = max(1, round(_PHRASE_GUARD_DIP_MIN_SEC / hop_sec))
+    dip_max_hops = max(dip_min_hops + 1, round(_PHRASE_GUARD_DIP_MAX_SEC / hop_sec))
+
+    hold_idx: int | None = None
+    phrase_peak_db = -120.0
+    for raw_idx in idxs:
+        idx = int(raw_idx)
+        level_db = float(rms_db[idx])
+        if level_db < floor_db:
+            continue
+        lo = max(0, idx - dip_max_hops)
+        hi = max(lo + 1, idx - dip_min_hops)
+        if level_db - float(np.min(rms_db[lo:hi])) >= _PHRASE_GUARD_RISE_DB:
+            hold_idx = idx
+            phrase_peak_db = max(phrase_peak_db, level_db)
+
+    if hold_idx is None:
+        return cue_frame
+
+    # Release hysteresis: hold past the phrase's natural decay (5 dB below its own peak,
+    # floored at audibility) so the final consonant and reverb tail are not clipped.
+    release_db = max(phrase_peak_db - _PHRASE_GUARD_RELEASE_DROP_DB, _VOCAL_AUDIBLE_ABS_DB)
+    end_idx = hold_idx
+    while (
+        end_idx + 1 < rms_db.size
+        and times[end_idx + 1] <= max_sec
+        and rms_db[end_idx + 1] >= release_db
+    ):
+        end_idx += 1
+
+    new_sec = float(times[end_idx]) + (ENVELOPE_WINDOW_MS / 2000.0)
+    return min(usable_out, max(cue_frame, round(new_sec * sample_rate)))
+
+
+def _apply_vocal_phrase_guard(
+    *,
+    vocal_probabilities: tuple[list[float], float],
+    track_duration: float,
+    tail_duration: float,
+    rms_db: npt.NDArray[np.float64],
+    times: npt.NDArray[np.float64],
+    tail_ref_db: float,
+    cue_frame: int,
+    usable_out: int,
+    sample_rate: int,
+) -> int:
+    """
+    Delay ``cue_frame`` up to 2.0 s when Smart Fades vocal data detects singing at the cue.
+
+    Works on both abrupt stops and audible fade-outs, stopping early if the audio drops
+    below audibility so dead silence is never held.
+    """
+    import numpy as np  # noqa: PLC0415
+
+    probs, frame_dur = vocal_probabilities
+    if not probs or frame_dur <= 0.0 or track_duration <= 0.0:
+        return cue_frame
+
+    cue_sec = cue_frame / float(sample_rate)
+    audible_floor = max(tail_ref_db + _VOCAL_AUDIBLE_REL_DB, _VOCAL_AUDIBLE_ABS_DB)
+
+    def _level_at(sec: float) -> float:
+        idx = int(np.searchsorted(times, sec))
+        idx = min(max(0, idx), rms_db.size - 1)
+        return float(rms_db[idx])
+
+    if _level_at(cue_sec) < audible_floor:
+        return cue_frame
+
+    tail_start = max(0.0, track_duration - tail_duration)
+    first_bin = max(0, int((tail_start + cue_sec) / frame_dur))
+    if first_bin >= len(probs) or probs[first_bin] < _VOCAL_PROB_THRESHOLD:
+        return cue_frame
+
+    max_sec = min(usable_out / float(sample_rate), cue_sec + _MAX_VOCAL_HOLD_SEC)
+    hold_sec = cue_sec
+    for bin_idx in range(first_bin, len(probs)):
+        local_sec = (bin_idx * frame_dur) - tail_start
+        if local_sec >= max_sec:
+            hold_sec = max_sec
+            break
+        if local_sec > cue_sec and _level_at(local_sec) < audible_floor:
+            hold_sec = local_sec
+            break
+        if probs[bin_idx] < _VOCAL_PROB_THRESHOLD:
+            hold_sec = max(cue_sec, local_sec)
+            break
+        hold_sec = max(cue_sec, local_sec)
+
+    return min(usable_out, max(cue_frame, round(hold_sec * sample_rate)))

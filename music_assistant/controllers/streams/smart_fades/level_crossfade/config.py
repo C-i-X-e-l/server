@@ -124,6 +124,20 @@ class LevelCrossfadeConfig:
         return cls(**params)
 
 
+@dataclass(frozen=True, slots=True)
+class TailLift:
+    """
+    Smooth peak-safe gain ramp applied to a quiet outgoing tail leading into a lone closing hit.
+
+    The gain rises linearly in decibels from ``0 dB`` at ``start_frame`` to ``gain_db`` at
+    ``end_frame`` and holds ``gain_db`` through the closing hit's ring-out.
+    """
+
+    start_frame: int
+    end_frame: int
+    gain_db: float
+
+
 @dataclass(slots=True)
 class LevelTransitionPlan:
     """
@@ -132,7 +146,9 @@ class LevelTransitionPlan:
     A boundary splits the outgoing track's held-back tail into three regions:
       1. ``pre_frames``: played completely untouched before the incoming track begins.
       2. ``overlap_frames``: blended with the incoming track's start (after skipping
-         ``fadein_trim_frames`` of leading silence).
+         ``fadein_trim_frames`` of leading silence). When ``fadeout_delay_frames > 0``,
+         the outgoing track stays at unity gain for that prefix while a near-silent
+         incoming intro builds underneath it before the outgoing fade-out curve starts.
       3. ``trailing_silence_frames``: silent frames stripped from the end of the tail.
     """
 
@@ -147,6 +163,8 @@ class LevelTransitionPlan:
     effective_trigger_db: float
     in_peak_db: float
     short_track_bypass: bool = False
+    fadeout_delay_frames: int = 0
+    tail_lift: TailLift | None = None
 
     @property
     def pre_seconds(self) -> float:
@@ -157,6 +175,11 @@ class LevelTransitionPlan:
     def overlap_seconds(self) -> float:
         """Return duration in seconds of the crossfade overlap."""
         return self.overlap_frames / self.sample_rate
+
+    @property
+    def fadeout_delay_seconds(self) -> float:
+        """Return duration in seconds the outgoing track holds unity gain inside the overlap."""
+        return self.fadeout_delay_frames / self.sample_rate
 
     @property
     def trailing_silence_seconds(self) -> float:

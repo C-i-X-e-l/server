@@ -176,7 +176,10 @@ from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
-from music_assistant.controllers.streams.smart_fades.level_crossfade import LevelCrossFade
+from music_assistant.controllers.streams.smart_fades.level_crossfade import (
+    LevelCrossFade,
+    TrackLevelMeter,
+)
 from music_assistant.controllers.streams.source_length import (
     apply_measured_duration,
     confirmed_source_length,
@@ -556,6 +559,22 @@ def fade_window_seconds(crossfade_mode: CrossfadeMode, standard_crossfade_durati
     if crossfade_mode == CrossfadeMode.LEVEL_CROSSFADE:
         return LEVEL_CROSSFADE_LOOKAHEAD
     return standard_crossfade_duration
+
+
+def _create_level_meter(
+    crossfade_mode: CrossfadeMode, pcm_format: AudioFormat
+) -> TrackLevelMeter | None:
+    """Create a whole-track RMS meter for ``LEVEL_CROSSFADE`` streams, or ``None`` otherwise."""
+    if crossfade_mode != CrossfadeMode.LEVEL_CROSSFADE:
+        return None
+    try:
+        return TrackLevelMeter(
+            pcm_format.content_type.value,
+            pcm_format.sample_rate,
+            pcm_format.channels,
+        )
+    except ValueError:
+        return None
 
 
 def held_tail_seconds(
@@ -2954,6 +2973,7 @@ class StreamsAudio:
         start_position = streamdetails.seek_position
 
         total_chunks_received = 0
+        level_meter = _create_level_meter(crossfade_mode, pcm_format)
         # the buffer this item plays from, as of its first chunk: a stop detaches it from
         # the streamdetails before it releases it, and the duration writeback must see that
         source_buffer: AudioBuffer | None = None
@@ -2974,6 +2994,8 @@ class StreamsAudio:
                 total_chunks_received += 1
                 if total_chunks_received == 1 and queue_item.streamdetails:
                     source_buffer = queue_item.streamdetails.buffer
+                if level_meter is not None:
+                    await level_meter.add_async(chunk)
                 tail_window.extend(chunk)
                 del chunk
                 hold_target = tail_hold_target(queue_item, crossfade_buffer_size, frame_size)
@@ -3153,6 +3175,9 @@ class StreamsAudio:
                         mode=transition_mode,
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
+                        fade_out_heard_level_db=(
+                            level_meter.usual_level_db if level_meter is not None else None
+                        ),
                     )
                     applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
@@ -3364,6 +3389,7 @@ class StreamsAudio:
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
+        last_heard_level_db: float | None = None
         last_streamdetails: StreamDetails | None = None
         last_queue_track: QueueItem | None = None
         last_play_log_entry: PlayLogEntry | None = None
@@ -3621,6 +3647,7 @@ class StreamsAudio:
                             mode=transition_mode,
                             fade_out_data=last_fadeout_part,
                             fade_in_bytes_len=incoming_crossfade_size,
+                            fade_out_heard_level_db=last_heard_level_db,
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
@@ -3674,6 +3701,7 @@ class StreamsAudio:
                 # must see
                 source_buffer: AudioBuffer | None = None
                 holding_back = item_crossfade_mode != CrossfadeMode.DISABLED
+                level_meter = _create_level_meter(item_crossfade_mode, pcm_format)
 
                 if last_fadeout_part:
                     # the item fades in over the one before: it does not start on its end
@@ -3747,6 +3775,8 @@ class StreamsAudio:
                         # accumulate chunks in the crossfade buffer: the outgoing tail
                         # window, or (at a boundary) whatever of the incoming overlap
                         # arrived before the mix starts
+                        if level_meter is not None:
+                            await level_meter.add_async(chunk)
                         crossfade_buffer.extend(chunk)
                         del chunk
                         hold_target = (
@@ -4000,6 +4030,9 @@ class StreamsAudio:
                     flow_mode=True,
                 ):
                     last_fadeout_part = bytes(crossfade_buffer[-crossfade_buffer_size:])
+                    last_heard_level_db = (
+                        level_meter.usual_level_db if level_meter is not None else None
+                    )
                     last_streamdetails = queue_track.streamdetails
                     last_queue_track = queue_track
                     last_play_log_entry = play_log_entry

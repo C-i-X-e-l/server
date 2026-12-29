@@ -15,18 +15,22 @@ from music_assistant.controllers.streams.audio_buffer import (
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade
 from music_assistant.controllers.streams.smart_fades.level_crossfade.dsp import (
     MAX_IN_TRIM_SEC,
+    MAX_INTRO_TUCK_SEC,
     SMOOTH_MS,
     analyze_incoming_head,
     apply_edge_ramp,
+    apply_tail_lift_gain,
     build_fade_in_curve,
     build_fade_out_curve,
     decode_pcm,
     encode_pcm,
+    measure_quiet_opening_seconds,
     pcm_bytes_per_sample,
     plan_transition,
     soft_limit,
 )
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
+from music_assistant.controllers.streams.smart_fades.vocal import parse_vocal_probabilities
 from music_assistant.helpers.audio import iter_pcm_slices
 
 if TYPE_CHECKING:
@@ -41,7 +45,9 @@ if TYPE_CHECKING:
     from music_assistant.controllers.streams.smart_fades.level_crossfade.config import (
         LevelCrossfadeConfig,
         LevelTransitionPlan,
+        TailLift,
     )
+    from music_assistant.models.audio_analysis import AudioAnalysisData
 
 
 class LevelCrossFade(SmartFade):
@@ -158,10 +164,27 @@ class LevelCrossFade(SmartFade):
                 yield chunk
             return
 
-        # Phase 1 (PRE): emit untouched outgoing audio lazily in ~1 s slices.
+        # Phase 1 (PRE): emit outgoing audio lazily in ~1 s slices, applying any planned
+        # peak-safe tail lift directly in NumPy when a lone closing hit was detected.
         if pre_bytes > 0:
+            fmt_token, channels, _, _ = _pcm_format_info(pcm_format)
+            pre_frame_offset = 0
             for pcm_slice in iter_pcm_slices(fade_out_part[:pre_bytes], pcm_format, 1000):
-                yield pcm_slice
+                slice_frames = len(pcm_slice) // frame_size
+                if plan.tail_lift is not None and (
+                    pre_frame_offset + slice_frames > plan.tail_lift.start_frame
+                ):
+                    yield await asyncio.to_thread(
+                        _lift_bytes,
+                        pcm_slice,
+                        fmt_token,
+                        channels,
+                        plan.tail_lift,
+                        pre_frame_offset,
+                    )
+                else:
+                    yield pcm_slice
+                pre_frame_offset += slice_frames
 
         # Phases 2 & 3 (OVERLAP + POST): blend overlap chunks, then stream incoming audio.
         fade_out_view = memoryview(fade_out_part)
@@ -170,6 +193,7 @@ class LevelCrossFade(SmartFade):
             fade_in_part,
             trim_in_bytes=trim_in_bytes,
             pcm_format=pcm_format,
+            overlap_start_frame=pre_bytes // frame_size,
         ):
             yield chunk
 
@@ -180,12 +204,13 @@ class LevelCrossFade(SmartFade):
         *,
         trim_in_bytes: int,
         pcm_format: AudioFormat,
+        overlap_start_frame: int = 0,
     ) -> AsyncGenerator[bytes]:
         """Blend overlapping outgoing and incoming PCM chunks and stream trailing POST audio."""
         fmt_token, channels, sample_rate, frame_size = _pcm_format_info(pcm_format)
 
-        # Pre-apply the outgoing fade-out curve once up front; each incoming chunk then only
-        # needs a single in-place add (plus optional fade-in prefix) before re-encoding.
+        # Pre-apply any tail lift and the outgoing fade-out curve (after optional quiet-intro
+        # hold delay) once up front; each incoming chunk then only needs a single in-place add.
         out_overlap, g_in_prefix = await asyncio.to_thread(
             _prepare_overlap_arrays,
             overlap_bytes,
@@ -194,6 +219,9 @@ class LevelCrossFade(SmartFade):
             sample_rate,
             self.config,
             self.plan.fadein_trim_frames > 0,
+            self.plan.fadeout_delay_frames,
+            self.plan.tail_lift,
+            overlap_start_frame,
         )
         total_overlap_frames = int(out_overlap.shape[0])
         g_in_len = 0 if g_in_prefix is None else int(g_in_prefix.shape[0])
@@ -362,6 +390,8 @@ async def build_level_crossfade(
     fade_in_bytes_len: int,
     pcm_format: AudioFormat,
     config: LevelCrossfadeConfig,
+    fade_out_heard_level_db: float | None = None,
+    fade_out_analysis: AudioAnalysisData | None = None,
 ) -> LevelCrossFade | None:
     """
     Build a ``LevelCrossFade`` for ``SmartFadesMixer``, or return ``None`` on error.
@@ -373,9 +403,13 @@ async def build_level_crossfade(
     :param fade_in_bytes_len: Expected incoming buffer length in bytes.
     :param pcm_format: Shared PCM format of both input buffers.
     :param config: Effective level-triggered crossfade configuration.
+    :param fade_out_heard_level_db: Whole-track usual RMS loudness in dBFS measured while
+        the outgoing track played (used when stored analysis is unavailable).
+    :param fade_out_analysis: Optional stored Smart Fades analysis for the outgoing track
+        (used opportunistically for whole-track reference loudness and vocal phrase protection).
     """
     try:
-        fadein_trim_sec, in_peak_db = await _peek_incoming_head(fade_in_streamdetails, logger)
+        in_head_info = await _peek_incoming_head_bytes(fade_in_streamdetails, logger)
         out_dur = (
             float(fade_out_streamdetails.duration) if fade_out_streamdetails.duration else None
         )
@@ -387,10 +421,11 @@ async def build_level_crossfade(
             pcm_format,
             fade_in_bytes_len,
             config,
-            fadein_trim_sec,
-            in_peak_db,
+            in_head_info,
             out_dur,
             in_dur,
+            fade_out_heard_level_db,
+            fade_out_analysis,
         )
 
         fade = LevelCrossFade(
@@ -402,7 +437,8 @@ async def build_level_crossfade(
         )
         logger.debug(
             "Built level crossfade [%s]: out_trim=%.2fs in_trim=%.2fs "
-            "ref=%.1fdB trig=%.1fdB -> overlap=%.2fs (pre=%.2fs, in_fade=%.0f%%, out_curve=%.1f%s)",
+            "ref=%.1fdB trig=%.1fdB -> overlap=%.2fs (pre=%.2fs, delay=%.2fs, "
+            "in_fade=%.0f%%, out_curve=%.1f%s%s)",
             effective_cfg.preset,
             plan.trailing_silence_seconds,
             plan.fadein_trim_seconds,
@@ -410,8 +446,10 @@ async def build_level_crossfade(
             plan.effective_trigger_db,
             plan.overlap_seconds,
             plan.pre_seconds,
+            plan.fadeout_delay_seconds,
             effective_cfg.fade_in_time_pct,
             effective_cfg.fade_out_curve,
+            f", lift=+{plan.tail_lift.gain_db:.1f}dB" if plan.tail_lift else "",
             ", short-track-bypass" if plan.short_track_bypass else "",
         )
     except Exception as err:  # noqa: BLE001 - falls back cleanly to StandardCrossFade
@@ -463,28 +501,29 @@ def _flush_aligned_pending(pending: bytearray, frame_size: int) -> bytes:
     return out
 
 
-async def _peek_incoming_head(
+async def _peek_incoming_head_bytes(
     fade_in_streamdetails: StreamDetails,
     logger: logging.Logger,
-) -> tuple[float, float]:
-    """Non-destructively inspect the incoming ``AudioBuffer`` for leading silence."""
+) -> tuple[bytes, str, int, int] | None:
+    """Non-destructively read the buffered prefix of the incoming ``AudioBuffer``."""
     # Never trim leading silence when playback started mid-track via an explicit seek.
     if fade_in_streamdetails.seek_position:
-        return 0.0, 0.0
+        return None
 
     audio_buffer = cast("AudioBuffer | None", fade_in_streamdetails.buffer)
     if audio_buffer is None:
-        return 0.0, 0.0
+        return None
 
     try:
         fmt_token, channels, sample_rate, _ = _pcm_format_info(audio_buffer.pcm_format)
     except ValueError as err:
         logger.debug("Level crossfade cannot inspect incoming format: %s", err)
-        return 0.0, 0.0
+        return None
 
-    # Read only already-buffered prefix chunks (plus a short bounded wait) so inspecting
-    # incoming silence never stalls track playback on slow remote streams.
-    max_chunks = max(1, math.ceil(MAX_IN_TRIM_SEC) + 1)
+    # Read up to MAX_IN_TRIM_SEC + MAX_INTRO_TUCK_SEC of already-resident prefix chunks
+    # (plus a short bounded wait for the first 2 chunks) so inspecting incoming silence and
+    # quiet openings never stalls playback on slow remote streams.
+    max_chunks = max(1, math.ceil(MAX_IN_TRIM_SEC + MAX_INTRO_TUCK_SEC) + 1)
     resident = audio_buffer.seconds_available
     chunks_to_read = max(1, min(max_chunks, resident if resident > 0 else 2))
 
@@ -502,26 +541,8 @@ async def _peek_incoming_head(
         raw_chunks.extend(chunk)
 
     if not raw_chunks:
-        return 0.0, 0.0
-
-    try:
-        return await asyncio.to_thread(
-            _analyze_incoming_bytes, raw_chunks, fmt_token, channels, sample_rate
-        )
-    except ValueError as err:
-        logger.debug("Level crossfade incoming head analysis failed: %s", err)
-        return 0.0, 0.0
-
-
-def _analyze_incoming_bytes(
-    raw_bytes: bytes | bytearray,
-    fmt_token: str,
-    channels: int,
-    sample_rate: int,
-) -> tuple[float, float]:
-    """Decode incoming PCM bytes and analyze leading silence (worker-thread helper)."""
-    head_arr = decode_pcm(raw_bytes, fmt_token, channels, copy=False)
-    return analyze_incoming_head(head_arr, sample_rate)
+        return None
+    return bytes(raw_chunks), fmt_token, channels, sample_rate
 
 
 def _plan_from_tail_bytes(
@@ -529,21 +550,72 @@ def _plan_from_tail_bytes(
     pcm_format: AudioFormat,
     fade_in_bytes_len: int,
     config: LevelCrossfadeConfig,
-    fadein_trim_sec: float,
-    in_peak_db: float,
+    in_head_info: tuple[bytes, str, int, int] | None,
     out_dur: float | None,
     in_dur: float | None,
+    fade_out_heard_level_db: float | None,
+    fade_out_analysis: AudioAnalysisData | None,
 ) -> tuple[LevelCrossfadeConfig, LevelTransitionPlan]:
-    """Decode outgoing tail bytes and compute the transition plan (worker-thread helper)."""
+    """Decode outgoing tail and incoming head and compute the transition plan (worker helper)."""
     fmt_token, channels, sample_rate, frame_size = _pcm_format_info(pcm_format)
     tail_samples = decode_pcm(fade_out_data, fmt_token, channels, copy=False)
     tail_seconds = tail_samples.shape[0] / float(sample_rate) if sample_rate > 0 else 0.0
+
+    fadein_trim_sec = 0.0
+    in_peak_db = 0.0
+    in_head_arr: npt.NDArray[np.float32] | None = None
+    in_head_sr = sample_rate
+    if in_head_info is not None:
+        raw_head, head_fmt, head_ch, head_sr = in_head_info
+        try:
+            in_head_arr = decode_pcm(raw_head, head_fmt, head_ch, copy=False)
+            in_head_sr = head_sr
+            fadein_trim_sec, in_peak_db = analyze_incoming_head(in_head_arr, head_sr)
+        except ValueError:
+            in_head_arr = None
 
     effective_cfg = (
         replace(config, max_overlap_sec=tail_seconds)
         if tail_seconds > 0.0 and config.max_overlap_sec > tail_seconds
         else config
     )
+
+    stored_rms: list[float] | None = None
+    stored_dur: float | None = None
+    vocal_probs: tuple[list[float], float] | None = None
+    if fade_out_analysis is not None:
+        if fade_out_analysis.rms_energy and fade_out_analysis.duration:
+            stored_rms = list(fade_out_analysis.rms_energy)
+            stored_dur = float(fade_out_analysis.duration)
+        if (timeline := parse_vocal_probabilities(fade_out_analysis)) is not None:
+            vocal_probs = (list(timeline.probabilities), float(timeline.frame_duration))
+            if stored_dur is None and fade_out_analysis.duration:
+                stored_dur = float(fade_out_analysis.duration)
+
+    # First pass estimates outgoing reference loudness so quiet incoming openings (e.g. ambient
+    # organ intros) are judged against the outgoing song's usual level rather than only a few
+    # buffered seconds of the quiet intro itself.
+    in_quiet_opening_sec = 0.0
+    if in_head_arr is not None and effective_cfg.auto_mix and effective_cfg.fade_in_time_pct <= 0.0:
+        ref_estimate = fade_out_heard_level_db
+        if ref_estimate is None:
+            prelim = plan_transition(
+                tail_samples,
+                sample_rate,
+                effective_cfg,
+                max_fade_in_frames=fade_in_bytes_len // frame_size,
+                fadein_trim_seconds=fadein_trim_sec,
+                in_peak_db=in_peak_db,
+                out_track_duration_sec=out_dur,
+                in_track_duration_sec=in_dur,
+                stored_rms_energy=stored_rms,
+                stored_track_duration=stored_dur,
+            )
+            ref_estimate = prelim.tail_ref_db
+        in_quiet_opening_sec = measure_quiet_opening_seconds(
+            in_head_arr, in_head_sr, fadein_trim_sec, ref_estimate
+        )
+
     plan = plan_transition(
         tail_samples,
         sample_rate,
@@ -553,6 +625,11 @@ def _plan_from_tail_bytes(
         in_peak_db=in_peak_db,
         out_track_duration_sec=out_dur,
         in_track_duration_sec=in_dur,
+        track_usual_db=fade_out_heard_level_db,
+        stored_rms_energy=stored_rms,
+        stored_track_duration=stored_dur,
+        vocal_probabilities=vocal_probs,
+        in_quiet_opening_seconds=in_quiet_opening_sec,
     )
     return effective_cfg, plan
 
@@ -564,6 +641,9 @@ def _prepare_overlap_arrays(
     sample_rate: int,
     cfg: LevelCrossfadeConfig,
     apply_cut_smoothing: bool,
+    fadeout_delay_frames: int = 0,
+    tail_lift: TailLift | None = None,
+    overlap_start_frame: int = 0,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32] | None]:
     """Pre-fade outgoing overlap audio in place and compute only the non-unity incoming gain prefix."""
     import numpy as np  # noqa: PLC0415
@@ -572,8 +652,17 @@ def _prepare_overlap_arrays(
     n_frames = int(out_overlap.shape[0])
     if n_frames == 0:
         return out_overlap, None
-    g_out = build_fade_out_curve(n_frames, cfg)
-    out_overlap *= g_out[:, np.newaxis]
+    if tail_lift is not None:
+        apply_tail_lift_gain(out_overlap, tail_lift, overlap_start_frame, in_place=True)
+
+    # When a quiet incoming opening is tucked underneath a cold-stopping outgoing track,
+    # keep the outgoing audio at unity for `fadeout_delay_frames` and apply the fade-out
+    # curve only across the remaining frames.
+    delay = min(n_frames, max(0, fadeout_delay_frames))
+    fade_len = n_frames - delay
+    if fade_len > 0:
+        g_out = build_fade_out_curve(fade_len, cfg)
+        out_overlap[delay:] *= g_out[:, np.newaxis]
 
     # When incoming fade-in is 0% (radio default), gain is 1.0 across the entire overlap
     # except for an optional anti-click ramp at the start; returning only the non-unity
@@ -588,6 +677,19 @@ def _prepare_overlap_arrays(
 
     g_in = build_fade_in_curve(n_frames, cfg, sample_rate, apply_cut_smoothing=apply_cut_smoothing)
     return out_overlap, g_in[:fade_frames]
+
+
+def _lift_bytes(
+    raw: bytes | memoryview,
+    fmt_token: str,
+    channels: int,
+    tail_lift: TailLift,
+    slice_start_frame: int,
+) -> bytes:
+    """Apply ``tail_lift`` gain ramp to a PRE PCM slice off the event loop."""
+    arr = decode_pcm(raw, fmt_token, channels, copy=True)
+    apply_tail_lift_gain(arr, tail_lift, slice_start_frame, in_place=True)
+    return encode_pcm(arr, fmt_token)
 
 
 def _blend_chunk_bytes(

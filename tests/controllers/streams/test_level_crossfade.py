@@ -28,15 +28,20 @@ from music_assistant.controllers.streams.smart_fades.level_crossfade import (
     SMOOTH_MS,
     LevelCrossFade,
     LevelCrossfadeConfig,
+    TailLift,
+    TrackLevelMeter,
     analyze_incoming_head,
+    apply_tail_lift_gain,
     build_fade_in_curve,
     build_fade_out_curve,
     build_level_crossfade,
+    calibrate_stored_usual_level,
     db_to_linear,
     decode_pcm,
     detect_trailing_silence_cut,
     encode_pcm,
     level_crossfade_config_from_mass,
+    measure_quiet_opening_seconds,
     plan_transition,
     soft_limit,
 )
@@ -539,3 +544,230 @@ def test_level_crossfade_config_from_mass_reads_presets_and_custom_sliders() -> 
     assert trim_only.auto_mix is False
     assert trim_only.min_overlap_sec == pytest.approx(0.0)
     assert trim_only.max_overlap_sec == pytest.approx(0.0)
+
+
+async def test_track_level_meter_and_whole_track_reference_on_long_fadeout() -> None:
+    """Whole-track loudness prevents an already-faded 20 s tail from lowering the trigger."""
+    meter = TrackLevelMeter("pcm_f32le", SR, 2)
+    short_pcm = encode_pcm(_sine(2.0, amp=0.5), "f32le")
+    await meter.add_async(short_pcm)
+    assert meter.usual_level_db is None  # < 5 s heard
+
+    # Feed 10 s of full-body audio (~-9 dBFS RMS) plus 3 s silence; silence must not skew meter.
+    body_pcm = encode_pcm(_sine(10.0, amp=0.5), "f32le")
+    sil_pcm = encode_pcm(_silence(3.0), "f32le")
+    await meter.add_async(body_pcm)
+    await meter.add_async(sil_pcm)
+    usual = meter.usual_level_db
+    assert usual is not None
+    assert -10.0 <= usual <= -8.0
+
+    # Simulate the last 20 s of a 40 s fade-out that starts at -20 dB and fades to -55 dB.
+    t = np.arange(SR * 20, dtype=np.float32) / SR
+    env = np.power(10.0, (-20.0 - 35.0 * (t / 20.0)) / 20.0).astype(np.float32)[:, None]
+    faded_tail = _sine(20.0, amp=1.0) * env
+
+    cfg = LevelCrossfadeConfig()  # radio preset: -25 dB
+    plan_tail_only = plan_transition(faded_tail, SR, cfg, max_fade_in_frames=SR * 20)
+    plan_whole = plan_transition(
+        faded_tail, SR, cfg, max_fade_in_frames=SR * 20, track_usual_db=usual
+    )
+    assert plan_whole.tail_ref_db == pytest.approx(usual, abs=0.5)
+    assert plan_whole.effective_trigger_db > plan_tail_only.effective_trigger_db + 8.0
+    assert plan_whole.pre_seconds < plan_tail_only.pre_seconds
+
+
+def test_calibrate_stored_usual_level_aligns_scale_offset() -> None:
+    """Stored whole-track RMS bins calibrate cleanly onto normalized live PCM levels."""
+    # 60 s song: first 45 s loud (amp 0.5), last 15 s quiet (amp 0.05); stored curve is +6 dB higher.
+    stored_bins = [1.0] * 90 + [0.1] * 30  # 120 bins over 60 s -> 0.5 s per bin
+    tail_times = np.linspace(0.0, 20.0, 2000, dtype=np.float64)
+    tail_rms_db = np.where(tail_times < 5.0, -6.0, -26.0)
+    calibrated = calibrate_stored_usual_level(stored_bins, 60.0, tail_rms_db, tail_times, 20.0)
+    assert calibrated is not None
+    assert calibrated == pytest.approx(-6.0, abs=0.8)
+
+
+def test_vocal_phrase_guard_holds_audible_fadeout_until_singing_ends() -> None:
+    """Opportunistic vocal probabilities delay the cue up to 2 s while singing is audible."""
+    t = np.arange(SR * 12, dtype=np.float32) / SR
+    env = np.power(10.0, (-30.0 * (t / 12.0)) / 20.0).astype(np.float32)[:, None]
+    tail = np.concatenate([_sine(4.0, amp=0.6), _sine(12.0, amp=0.6) * env], axis=0)
+    cfg = LevelCrossfadeConfig(trigger_db=-12.0, max_overlap_sec=8.5)
+
+    base_plan = plan_transition(tail, SR, cfg, max_fade_in_frames=SR * 20)
+    # Place a vocal phrase spanning 1.2 s past the base cue inside a 60 s track.
+    track_dur = 60.0
+    tail_start = track_dur - (tail.shape[0] / SR)
+    frame_dur = 0.1
+    probs = [0.0] * int(track_dur / frame_dur)
+    cue_track_t = tail_start + base_plan.pre_seconds
+    for idx in range(int((cue_track_t - 0.5) / frame_dur), int((cue_track_t + 1.2) / frame_dur)):
+        if 0 <= idx < len(probs):
+            probs[idx] = 0.9
+
+    guarded = plan_transition(
+        tail,
+        SR,
+        cfg,
+        max_fade_in_frames=SR * 20,
+        stored_track_duration=track_dur,
+        vocal_probabilities=(probs, frame_dur),
+    )
+    assert guarded.pre_seconds >= base_plan.pre_seconds + 0.9
+    assert guarded.pre_seconds <= base_plan.pre_seconds + 2.05
+
+
+async def test_quiet_intro_tuck_holds_outgoing_cold_ending_at_unity() -> None:
+    """Near-silent incoming intros tuck underneath a cold-stopping outgoing track."""
+    pcm_fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=SR, bit_depth=32, channels=2
+    )
+    # Outgoing track: crisp 8 s cold ending + 1 s silence.
+    out_arr = np.concatenate([_sine(8.0, freq=220.0, amp=0.5), _silence(1.0)], axis=0)
+    # Incoming track: 0.2 s silence + 4 s very quiet (-36 dBFS) ambient organ + loud main body.
+    in_arr = np.concatenate(
+        [
+            _silence(0.2),
+            _sine(4.0, freq=440.0, amp=db_to_linear(-36.0)),
+            _sine(6.0, freq=440.0, amp=0.5),
+        ],
+        axis=0,
+    )
+    opening_sec = measure_quiet_opening_seconds(in_arr[: SR * 4], SR, 0.2, reference_db=-9.0)
+    assert opening_sec >= 3.5
+
+    plan = plan_transition(
+        out_arr,
+        SR,
+        LevelCrossfadeConfig(),
+        max_fade_in_frames=in_arr.shape[0],
+        fadein_trim_seconds=0.18,
+        in_quiet_opening_seconds=opening_sec,
+    )
+    assert plan.fadeout_delay_seconds >= 3.0
+    assert plan.overlap_seconds >= plan.fadeout_delay_seconds
+    assert plan.pre_seconds <= 5.0
+
+    # Verify apply() keeps the outgoing cold ending at full level during fadeout_delay_frames.
+    out_bytes = encode_pcm(out_arr, "f32le")
+    in_bytes = encode_pcm(in_arr, "f32le")
+    fade = LevelCrossFade(
+        logger=logging.getLogger("test"),
+        config=LevelCrossfadeConfig(),
+        plan=plan,
+        pcm_format=pcm_fmt,
+        fade_in_bytes_len=len(in_bytes),
+    )
+    rendered = decode_pcm(
+        b"".join([chunk async for chunk in fade.apply(out_bytes, in_bytes, pcm_fmt)]),
+        "f32le",
+        channels=2,
+    )
+    # Midpoint of the tucked delay region must still carry the full ~0.5 outgoing amplitude!
+    mid_delay = plan.pre_frames + (plan.fadeout_delay_frames // 2)
+    assert float(np.max(np.abs(rendered[mid_delay : mid_delay + 2048]))) >= 0.45
+
+
+def test_ringing_chord_lead_and_cold_stop_echo_guard() -> None:
+    """Clean decaying final chords enter slightly earlier; short cold-stop echoes stay protected."""
+    cfg = LevelCrossfadeConfig(trigger_db=-20.0)
+    # 4 s steady + 2.5 s smooth exponential chord ring-out (-22 dB) + 2 s silence.
+    t_ring = np.arange(round(2.5 * SR), dtype=np.float32) / SR
+    ring_env = np.power(10.0, (-22.0 * (t_ring / 2.5)) / 20.0).astype(np.float32)[:, None]
+    ring_tail = np.concatenate(
+        [_sine(4.0, amp=0.5), _sine(2.5, amp=0.5) * ring_env, _silence(2.0)], axis=0
+    )
+    ring_plan = plan_transition(ring_tail, SR, cfg, max_fade_in_frames=SR * 20)
+    # Ring lead-in pulls pre_seconds earlier than the raw 6.2 s -20 dB crossing.
+    assert ring_plan.pre_seconds < 6.0
+
+    # Cold stop with a brief 0.35 s quiet reverb tail (-16 dB) before silence: must wait for echo.
+    echo_tail = np.concatenate(
+        [
+            _sine(5.0, amp=0.6),
+            _sine(0.35, amp=0.6 * db_to_linear(-16.0)),
+            _silence(2.0),
+        ],
+        axis=0,
+    )
+    echo_plan = plan_transition(
+        echo_tail, SR, LevelCrossfadeConfig(trigger_db=-10.0), max_fade_in_frames=SR * 20
+    )
+    assert echo_plan.pre_seconds >= 5.25
+
+
+async def test_standalone_closing_hit_protects_ring_and_applies_peak_safe_lift() -> None:
+    """A lone closing hit (e.g. final gong) rings out cleanly with a peak-safe NumPy lift."""
+    pcm_fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=SR, bit_depth=32, channels=2
+    )
+    # 3 s body -> 5 s quiet bed (-34 dB) -> isolated gong hit (-14 dB) decaying over 5 s.
+    t_gong = np.arange(SR * 5, dtype=np.float32) / SR
+    gong_env = np.power(10.0, (-14.0 - 16.0 * (t_gong / 5.0)) / 20.0).astype(np.float32)[:, None]
+    tail = np.concatenate(
+        [
+            _sine(3.0, amp=0.6),
+            _sine(5.0, amp=0.6 * db_to_linear(-34.0)),
+            _sine(5.0, freq=180.0, amp=0.6) * gong_env,
+        ],
+        axis=0,
+    )
+    plan = plan_transition(tail, SR, LevelCrossfadeConfig(), max_fade_in_frames=SR * 20)
+    # Must protect the gong hit at t=8.0 s plus >= 3.5 s ring-out (pre + overlap stays >= 11.5 s).
+    assert plan.pre_seconds >= 11.2 or (plan.pre_seconds + plan.overlap_seconds) >= 11.5
+    assert plan.tail_lift is not None
+    assert 1.0 <= plan.tail_lift.gain_db <= 8.0
+
+    # Verify pure-NumPy apply_tail_lift_gain and LevelCrossFade.apply stay cleanly below 0 dBFS.
+    lifted = apply_tail_lift_gain(tail, plan.tail_lift, slice_start_frame=0)
+    assert float(np.max(np.abs(lifted[SR * 8 : SR * 9]))) > float(
+        np.max(np.abs(tail[SR * 8 : SR * 9]))
+    )
+    assert float(np.max(np.abs(lifted))) <= 0.999
+
+    out_bytes = encode_pcm(tail, "f32le")
+    in_bytes = encode_pcm(_sine(5.0, freq=660.0, amp=0.4), "f32le")
+    fade = LevelCrossFade(
+        logger=logging.getLogger("test"),
+        config=LevelCrossfadeConfig(),
+        plan=plan,
+        pcm_format=pcm_fmt,
+        fade_in_bytes_len=len(in_bytes),
+    )
+    rendered = decode_pcm(
+        b"".join([chunk async for chunk in fade.apply(out_bytes, in_bytes, pcm_fmt)]),
+        "f32le",
+        channels=2,
+    )
+    assert float(np.max(np.abs(rendered))) <= 0.999
+    assert isinstance(plan.tail_lift, TailLift)
+
+
+def test_phrase_resurgence_guard_protects_final_word_without_delaying_monotonic_fade() -> None:
+    """A final syllable surging right below the trigger is protected; monotonic fades are not."""
+    cfg = LevelCrossfadeConfig()  # radio preset: -25 dB
+    # 4 s body (-9 dB RMS) -> drops to -35 dB (0.4 s pause) -> final word surges to -35.2 dB
+    # (1.2 dB below the -34 dB trigger, +4 dB above a -39 dB breath dip) for 0.6 s -> fades out.
+    body = _sine(4.0, amp=0.5)
+    dip_amp = 0.5 * db_to_linear(-31.0)
+    word_amp = 0.5 * db_to_linear(-26.2)
+    t_fade = np.arange(SR * 4, dtype=np.float32) / SR
+    fade_env = np.power(10.0, (-30.0 - 25.0 * (t_fade / 4.0)) / 20.0).astype(np.float32)[:, None]
+
+    with_word = np.concatenate(
+        [
+            body,
+            _sine(0.5, amp=dip_amp),
+            _sine(0.6, amp=word_amp),
+            _sine(4.0, amp=0.5) * fade_env,
+        ],
+        axis=0,
+    )
+    monotonic = np.concatenate([body, _sine(4.0, amp=0.5) * fade_env], axis=0)
+
+    plan_word = plan_transition(with_word, SR, cfg, max_fade_in_frames=SR * 20)
+    plan_mono = plan_transition(monotonic, SR, cfg, max_fade_in_frames=SR * 20)
+    # Must hold past the final word ending at t=5.1 s, while monotonic fade cues right at ~4.1 s.
+    assert plan_word.pre_seconds >= 5.0
+    assert plan_mono.pre_seconds <= 4.35
