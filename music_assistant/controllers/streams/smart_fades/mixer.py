@@ -60,6 +60,7 @@ class SmartFadesMixer:
         fade_out_data: bytes,
         fade_in_bytes_len: int,
         fade_out_heard_level_db: float | None = None,
+        fade_in_playback_speed: float = 1.0,
     ) -> SmartFade:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
@@ -78,6 +79,7 @@ class SmartFadesMixer:
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         :param fade_out_heard_level_db: Whole-track usual RMS loudness in dBFS measured
             while the outgoing track played (used by LEVEL_CROSSFADE when unanalyzed).
+        :param fade_in_playback_speed: Playback speed of the incoming track (1.0 = normal speed).
         """
         if mode == CrossfadeMode.VOICE_OVER:
             # a declared transition: played as declared, never planned or degraded
@@ -109,6 +111,7 @@ class SmartFadesMixer:
                 fade_in_bytes_len=fade_in_bytes_len,
                 pcm_format=pcm_format,
                 fade_out_heard_level_db=fade_out_heard_level_db,
+                fade_in_playback_speed=fade_in_playback_speed,
             )
         if smart_fade is None:
             smart_fade = await self._build_standard_crossfade(
@@ -373,21 +376,30 @@ class SmartFadesMixer:
         fade_in_bytes_len: int,
         pcm_format: AudioFormat,
         fade_out_heard_level_db: float | None = None,
+        fade_in_playback_speed: float = 1.0,
     ) -> tuple[SmartFade | None, AudioAnalysisData | None]:
         """Attempt to build a LevelCrossFade, returning ``None`` to fall back to standard."""
         config = level_crossfade_config_from_mass(self.streams.mass)
         fade_out_analysis: AudioAnalysisData | None = None
+        fade_in_analysis: AudioAnalysisData | None = None
         if hasattr(self.streams, "audio_analysis") and hasattr(
             self.streams.audio_analysis, "get_audio_analysis"
         ):
             try:
-                loaded = await self.streams.audio_analysis.get_audio_analysis(
+                loaded_out = await self.streams.audio_analysis.get_audio_analysis(
                     fade_out_streamdetails.item_id,
                     fade_out_streamdetails.provider,
                     priority=(SMART_FADES_ANALYSIS_DOMAIN,),
                 )
-                if isinstance(loaded, AudioAnalysisData):
-                    fade_out_analysis = loaded
+                if isinstance(loaded_out, AudioAnalysisData):
+                    fade_out_analysis = loaded_out
+                loaded_in = await self.streams.audio_analysis.get_audio_analysis(
+                    fade_in_streamdetails.item_id,
+                    fade_in_streamdetails.provider,
+                    priority=(SMART_FADES_ANALYSIS_DOMAIN,),
+                )
+                if isinstance(loaded_in, AudioAnalysisData):
+                    fade_in_analysis = loaded_in
             except Exception as err:  # noqa: BLE001 - optional analysis lookup never blocks level fade
                 self.logger.debug("Optional analysis lookup skipped for level crossfade: %s", err)
         fade = await build_level_crossfade(
@@ -400,5 +412,7 @@ class SmartFadesMixer:
             config=config,
             fade_out_heard_level_db=fade_out_heard_level_db,
             fade_out_analysis=fade_out_analysis,
+            fade_in_analysis=fade_in_analysis,
+            fade_in_playback_speed=fade_in_playback_speed,
         )
         return fade, fade_out_analysis

@@ -42,6 +42,7 @@ from music_assistant.controllers.streams.smart_fades.level_crossfade import (
     encode_pcm,
     level_crossfade_config_from_mass,
     measure_quiet_opening_seconds,
+    measure_stored_quiet_opening_seconds,
     plan_transition,
     soft_limit,
 )
@@ -771,3 +772,157 @@ def test_phrase_resurgence_guard_protects_final_word_without_delaying_monotonic_
     # Must hold past the final word ending at t=5.1 s, while monotonic fade cues right at ~4.1 s.
     assert plan_word.pre_seconds >= 5.0
     assert plan_mono.pre_seconds <= 4.35
+
+
+def test_track_level_meter_compensates_mid_track_dynamic_gain_ramp() -> None:
+    """Dynamic volume normalization gain shifts align earlier blocks onto the tail's gain."""
+    meter = TrackLevelMeter("pcm_f32le", SR, 2)
+    # First 8 s played at 0 dB gain (amp 0.5 -> ~-9 dBFS); last 4 s ramped down -6 dB (amp 0.25).
+    meter.add(encode_pcm(_sine(8.0, amp=0.5), "f32le"))
+    meter.add(encode_pcm(_sine(4.0, amp=0.25), "f32le"))
+
+    raw = meter.usual_level_db
+    compensated = meter.compensated_usual_level_db(lambda t: 0.0 if t < 8.0 else -6.0)
+    assert raw is not None
+    assert compensated is not None
+    # Uncompensated sees mostly the louder 0 dB section (~-9 dBFS); compensated aligns to -15 dBFS.
+    assert raw > -10.5
+    assert compensated == pytest.approx(raw - 6.0, abs=0.4)
+
+
+def test_fadeout_intro_tuck_and_coda_rejection() -> None:
+    """Quiet incoming openings tuck under recorded fade-outs, but not over false-ending codas."""
+    cfg = LevelCrossfadeConfig(trigger_db=-20.0, max_overlap_sec=8.5)
+    # Smooth recorded fade-out: 4 s body + 6 s exponential -30 dB decay + 1 s silence.
+    t_fade = np.arange(SR * 6, dtype=np.float32) / SR
+    fade_env = np.power(10.0, (-30.0 * (t_fade / 6.0)) / 20.0).astype(np.float32)[:, None]
+    fade_tail = np.concatenate([_sine(4.0, amp=0.5), _sine(6.0, amp=0.5) * fade_env, _silence(1.0)])
+
+    tucked = plan_transition(
+        fade_tail,
+        SR,
+        cfg,
+        max_fade_in_frames=SR * 20,
+        in_quiet_opening_seconds=3.0,
+        in_fadeout_quiet_opening_seconds=2.5,
+    )
+    # Expect fadeout_delay ~2.4 s (2.5 s minus the 0.1 s fade-out safety margin).
+    assert tucked.fadeout_delay_seconds == pytest.approx(2.4, abs=0.2)
+
+    # Coda / false ending: drops below -9 dB to -18 dB for 2 s, comes back to -10 dB (+8 dB rise
+    # while above -13 dB), then tapers down; must NOT be classified as a recorded fade-out.
+    coda_tail = np.concatenate(
+        [
+            _sine(3.0, amp=0.5),
+            _sine(2.0, amp=0.5 * db_to_linear(-18.0)),
+            _sine(2.0, amp=0.5 * db_to_linear(-10.0)),
+            _sine(2.0, amp=0.5 * db_to_linear(-16.0)),
+            _sine(2.0, amp=0.5 * db_to_linear(-24.0)),
+        ]
+    )
+    coda_plan = plan_transition(
+        coda_tail,
+        SR,
+        cfg,
+        max_fade_in_frames=SR * 20,
+        in_quiet_opening_seconds=3.0,
+        in_fadeout_quiet_opening_seconds=2.5,
+    )
+    assert coda_plan.fadeout_delay_seconds == pytest.approx(0.0)
+
+    # Also verify stored opening helper computes quiet lead-in accurately from RMS bins.
+    stored_bins = [0.005] * 12 + [0.5] * 108  # 60 s track, 0.5 s/bin, loud at 6.0 s
+    assert measure_stored_quiet_opening_seconds(stored_bins, 60.0, trim_seconds=1.0) == (
+        pytest.approx(4.5, abs=0.6)
+    )
+
+
+def test_spectral_voice_guard_holds_unaccompanied_voice_but_ignores_bass_chord() -> None:
+    """On an abrupt cold stop without ML data, spectral voice guard protects closing speech."""
+    cfg = LevelCrossfadeConfig(trigger_db=-12.0, max_overlap_sec=8.5)
+    body = _sine(5.0, freq=120.0, amp=0.6)
+
+    # Unaccompanied voice-like closing syllable (-15 dB, mid-high formant + 6 kHz sibilance,
+    # zero sub-200 Hz bass) lasting 0.85 s (past the 0.5 s echo guard) after the band stops.
+    voice_sig = (
+        _sine(0.85, freq=850.0, amp=0.6 * db_to_linear(-15.0))
+        + _sine(0.85, freq=6500.0, amp=0.6 * db_to_linear(-22.0))
+    ).astype(np.float32)
+    tail_voice = np.concatenate([body, voice_sig, _silence(2.0)], axis=0)
+
+    # Ringing bass guitar chord at the exact same -15 dB level (dominated by 110 Hz bass).
+    bass_sig = _sine(0.85, freq=110.0, amp=0.6 * db_to_linear(-15.0))
+    tail_bass = np.concatenate([body, bass_sig, _silence(2.0)], axis=0)
+
+    plan_voice = plan_transition(tail_voice, SR, cfg, max_fade_in_frames=SR * 20)
+    plan_bass = plan_transition(tail_bass, SR, cfg, max_fade_in_frames=SR * 20)
+    # Voice-like closing syllable must be protected (~5.7+ s), while bass chord does not trigger.
+    assert plan_voice.pre_seconds >= 5.65
+    assert plan_bass.pre_seconds <= 5.25
+
+
+async def test_playback_speed_scales_incoming_trim_and_tuck() -> None:
+    """Playback speed > 1.0 scales incoming trim and quiet-opening durations proportionally."""
+    pcm_fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=SR, bit_depth=32, channels=2
+    )
+    out_bytes = encode_pcm(np.concatenate([_sine(8.0, amp=0.5), _silence(1.0)]), "f32le")
+    in_arr = np.concatenate(
+        [
+            _silence(1.0),
+            _sine(4.0, freq=440.0, amp=db_to_linear(-36.0)),
+            _sine(6.0, freq=440.0, amp=0.5),
+        ],
+        axis=0,
+    )
+    in_bytes = encode_pcm(in_arr, "f32le")
+
+    class _HeadBuf:
+        pcm_format = pcm_fmt
+        seconds_available = 11
+        first_buffered_chunk = 0
+
+        async def read_chunk_for_analysis(self, index: int) -> bytes:
+            stride = SR * 8
+            start = index * stride
+            if start >= len(in_bytes):
+                raise AudioBufferEOF
+            return in_bytes[start : start + stride]
+
+    out_sd = StreamDetails(
+        provider="test", item_id="a", audio_format=pcm_fmt, media_type=MediaType.TRACK
+    )
+    in_sd = StreamDetails(
+        provider="test", item_id="b", audio_format=pcm_fmt, media_type=MediaType.TRACK
+    )
+    in_sd.buffer = _HeadBuf()
+
+    fade_1x = await build_level_crossfade(
+        logger=logging.getLogger("test"),
+        fade_in_streamdetails=in_sd,
+        fade_out_streamdetails=out_sd,
+        fade_out_data=out_bytes,
+        fade_in_bytes_len=len(in_bytes),
+        pcm_format=pcm_fmt,
+        config=LevelCrossfadeConfig(),
+        fade_in_playback_speed=1.0,
+    )
+    fade_2x = await build_level_crossfade(
+        logger=logging.getLogger("test"),
+        fade_in_streamdetails=in_sd,
+        fade_out_streamdetails=out_sd,
+        fade_out_data=out_bytes,
+        fade_in_bytes_len=len(in_bytes),
+        pcm_format=pcm_fmt,
+        config=LevelCrossfadeConfig(),
+        fade_in_playback_speed=2.0,
+    )
+    assert fade_1x is not None
+    assert fade_2x is not None
+    assert fade_1x.plan.fadein_trim_seconds >= 0.8
+    assert fade_2x.plan.fadein_trim_seconds == pytest.approx(
+        fade_1x.plan.fadein_trim_seconds / 2.0, abs=0.05
+    )
+    assert fade_2x.plan.fadeout_delay_seconds == pytest.approx(
+        fade_1x.plan.fadeout_delay_seconds / 2.0, abs=0.15
+    )

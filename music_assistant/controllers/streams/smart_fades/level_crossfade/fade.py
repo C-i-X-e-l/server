@@ -14,8 +14,7 @@ from music_assistant.controllers.streams.audio_buffer import (
 )
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade
 from music_assistant.controllers.streams.smart_fades.level_crossfade.dsp import (
-    MAX_IN_TRIM_SEC,
-    MAX_INTRO_TUCK_SEC,
+    OPENING_PEEK_MAX_SEC,
     SMOOTH_MS,
     analyze_incoming_head,
     apply_edge_ramp,
@@ -25,6 +24,7 @@ from music_assistant.controllers.streams.smart_fades.level_crossfade.dsp import 
     decode_pcm,
     encode_pcm,
     measure_quiet_opening_seconds,
+    measure_stored_quiet_opening_seconds,
     pcm_bytes_per_sample,
     plan_transition,
     soft_limit,
@@ -381,7 +381,7 @@ class LevelCrossFade(SmartFade):
             yield pcm_slice
 
 
-async def build_level_crossfade(
+async def build_level_crossfade(  # noqa: PLR0913
     *,
     logger: logging.Logger,
     fade_in_streamdetails: StreamDetails,
@@ -392,6 +392,8 @@ async def build_level_crossfade(
     config: LevelCrossfadeConfig,
     fade_out_heard_level_db: float | None = None,
     fade_out_analysis: AudioAnalysisData | None = None,
+    fade_in_analysis: AudioAnalysisData | None = None,
+    fade_in_playback_speed: float = 1.0,
 ) -> LevelCrossFade | None:
     """
     Build a ``LevelCrossFade`` for ``SmartFadesMixer``, or return ``None`` on error.
@@ -407,6 +409,9 @@ async def build_level_crossfade(
         the outgoing track played (used when stored analysis is unavailable).
     :param fade_out_analysis: Optional stored Smart Fades analysis for the outgoing track
         (used opportunistically for whole-track reference loudness and vocal phrase protection).
+    :param fade_in_analysis: Optional stored Smart Fades analysis for the incoming track
+        (used opportunistically to measure near-silent openings more accurately).
+    :param fade_in_playback_speed: Playback speed of the incoming track (1.0 = normal speed).
     """
     try:
         in_head_info = await _peek_incoming_head_bytes(fade_in_streamdetails, logger)
@@ -426,6 +431,8 @@ async def build_level_crossfade(
             in_dur,
             fade_out_heard_level_db,
             fade_out_analysis,
+            fade_in_analysis,
+            fade_in_playback_speed,
         )
 
         fade = LevelCrossFade(
@@ -511,7 +518,7 @@ async def _peek_incoming_head_bytes(
         return None
 
     audio_buffer = cast("AudioBuffer | None", fade_in_streamdetails.buffer)
-    if audio_buffer is None:
+    if audio_buffer is None or getattr(audio_buffer, "first_buffered_chunk", 0):
         return None
 
     try:
@@ -520,12 +527,11 @@ async def _peek_incoming_head_bytes(
         logger.debug("Level crossfade cannot inspect incoming format: %s", err)
         return None
 
-    # Read up to MAX_IN_TRIM_SEC + MAX_INTRO_TUCK_SEC of already-resident prefix chunks
-    # (plus a short bounded wait for the first 2 chunks) so inspecting incoming silence and
-    # quiet openings never stalls playback on slow remote streams.
-    max_chunks = max(1, math.ceil(MAX_IN_TRIM_SEC + MAX_INTRO_TUCK_SEC) + 1)
+    # Read up to 45 s of already-resident prefix chunks without blocking (or a short bounded
+    # wait for the first 2 chunks when nothing is buffered yet) so long ambient intros are
+    # measured accurately without stalling slow remote streams.
     resident = audio_buffer.seconds_available
-    chunks_to_read = max(1, min(max_chunks, resident if resident > 0 else 2))
+    chunks_to_read = max(1, min(OPENING_PEEK_MAX_SEC, resident if resident > 0 else 2))
 
     raw_chunks = bytearray()
     for idx in range(chunks_to_read):
@@ -545,7 +551,7 @@ async def _peek_incoming_head_bytes(
     return bytes(raw_chunks), fmt_token, channels, sample_rate
 
 
-def _plan_from_tail_bytes(
+def _plan_from_tail_bytes(  # noqa: PLR0913
     fade_out_data: bytes,
     pcm_format: AudioFormat,
     fade_in_bytes_len: int,
@@ -555,11 +561,14 @@ def _plan_from_tail_bytes(
     in_dur: float | None,
     fade_out_heard_level_db: float | None,
     fade_out_analysis: AudioAnalysisData | None,
+    fade_in_analysis: AudioAnalysisData | None = None,
+    fade_in_playback_speed: float = 1.0,
 ) -> tuple[LevelCrossfadeConfig, LevelTransitionPlan]:
     """Decode outgoing tail and incoming head and compute the transition plan (worker helper)."""
     fmt_token, channels, sample_rate, frame_size = _pcm_format_info(pcm_format)
     tail_samples = decode_pcm(fade_out_data, fmt_token, channels, copy=False)
     tail_seconds = tail_samples.shape[0] / float(sample_rate) if sample_rate > 0 else 0.0
+    in_speed = max(0.25, float(fade_in_playback_speed))
 
     fadein_trim_sec = 0.0
     in_peak_db = 0.0
@@ -592,36 +601,70 @@ def _plan_from_tail_bytes(
             if stored_dur is None and fade_out_analysis.duration:
                 stored_dur = float(fade_out_analysis.duration)
 
-    # First pass estimates outgoing reference loudness so quiet incoming openings (e.g. ambient
-    # organ intros) are judged against the outgoing song's usual level rather than only a few
-    # buffered seconds of the quiet intro itself.
+    in_stored_rms: list[float] | None = None
+    in_stored_dur: float | None = None
+    if fade_in_analysis is not None and fade_in_analysis.rms_energy and fade_in_analysis.duration:
+        in_stored_rms = list(fade_in_analysis.rms_energy)
+        in_stored_dur = float(fade_in_analysis.duration)
+
+    # First pass locates the outgoing reference loudness and base cue point so quiet incoming
+    # openings (e.g. ambient organ intros) are judged accurately against the outgoing song and,
+    # on fade-outs, capped below the outgoing pre-cue level so closing vocals are never masked.
     in_quiet_opening_sec = 0.0
-    if in_head_arr is not None and effective_cfg.auto_mix and effective_cfg.fade_in_time_pct <= 0.0:
-        ref_estimate = fade_out_heard_level_db
-        if ref_estimate is None:
-            prelim = plan_transition(
-                tail_samples,
-                sample_rate,
-                effective_cfg,
-                max_fade_in_frames=fade_in_bytes_len // frame_size,
-                fadein_trim_seconds=fadein_trim_sec,
-                in_peak_db=in_peak_db,
-                out_track_duration_sec=out_dur,
-                in_track_duration_sec=in_dur,
-                stored_rms_energy=stored_rms,
-                stored_track_duration=stored_dur,
-            )
-            ref_estimate = prelim.tail_ref_db
-        in_quiet_opening_sec = measure_quiet_opening_seconds(
-            in_head_arr, in_head_sr, fadein_trim_sec, ref_estimate
+    in_fadeout_quiet_opening_sec: float | None = None
+    if (
+        (in_head_arr is not None or in_stored_rms is not None)
+        and effective_cfg.auto_mix
+        and effective_cfg.fade_in_time_pct <= 0.0
+    ):
+        prelim = plan_transition(
+            tail_samples,
+            sample_rate,
+            effective_cfg,
+            max_fade_in_frames=fade_in_bytes_len // frame_size,
+            fadein_trim_seconds=fadein_trim_sec / in_speed,
+            in_peak_db=in_peak_db,
+            out_track_duration_sec=out_dur,
+            in_track_duration_sec=in_dur,
+            track_usual_db=fade_out_heard_level_db,
+            stored_rms_energy=stored_rms,
+            stored_track_duration=stored_dur,
+            vocal_probabilities=vocal_probs,
         )
+        ref_estimate = prelim.tail_ref_db
+        if in_head_arr is not None:
+            in_quiet_opening_sec = measure_quiet_opening_seconds(
+                in_head_arr,
+                in_head_sr,
+                fadein_trim_sec,
+                ref_estimate,
+                stored_rms_energy=in_stored_rms,
+                stored_track_duration=in_stored_dur,
+            )
+            pre_cue_db = _pre_cue_level_db(tail_samples, sample_rate, prelim.pre_frames)
+            if pre_cue_db is not None:
+                # Keep fade-out tucks at least 3 dB below the outgoing audio right before
+                # the handover so quiet closing vocals stay completely clear.
+                in_fadeout_quiet_opening_sec = measure_quiet_opening_seconds(
+                    in_head_arr,
+                    in_head_sr,
+                    fadein_trim_sec,
+                    ref_estimate,
+                    ceiling_db=pre_cue_db - 3.0,
+                    stored_rms_energy=in_stored_rms,
+                    stored_track_duration=in_stored_dur,
+                )
+        elif in_stored_rms is not None and in_stored_dur is not None:
+            in_quiet_opening_sec = measure_stored_quiet_opening_seconds(
+                in_stored_rms, in_stored_dur, fadein_trim_sec
+            )
 
     plan = plan_transition(
         tail_samples,
         sample_rate,
         effective_cfg,
         max_fade_in_frames=fade_in_bytes_len // frame_size,
-        fadein_trim_seconds=fadein_trim_sec,
+        fadein_trim_seconds=fadein_trim_sec / in_speed,
         in_peak_db=in_peak_db,
         out_track_duration_sec=out_dur,
         in_track_duration_sec=in_dur,
@@ -629,9 +672,33 @@ def _plan_from_tail_bytes(
         stored_rms_energy=stored_rms,
         stored_track_duration=stored_dur,
         vocal_probabilities=vocal_probs,
-        in_quiet_opening_seconds=in_quiet_opening_sec,
+        in_quiet_opening_seconds=in_quiet_opening_sec / in_speed,
+        in_fadeout_quiet_opening_seconds=(
+            in_fadeout_quiet_opening_sec / in_speed
+            if in_fadeout_quiet_opening_sec is not None
+            else None
+        ),
     )
     return effective_cfg, plan
+
+
+def _pre_cue_level_db(
+    tail_samples: npt.NDArray[np.float32],
+    sample_rate: int,
+    cue_frame: int,
+) -> float | None:
+    """Return representative RMS level in dBFS over the 1.5 s leading into ``cue_frame``."""
+    import numpy as np  # noqa: PLC0415
+
+    if sample_rate <= 0 or cue_frame <= 0 or tail_samples.shape[0] == 0:
+        return None
+    end = min(tail_samples.shape[0], cue_frame)
+    start = max(0, end - round(1.5 * sample_rate))
+    seg = tail_samples[start:end]
+    if seg.shape[0] == 0:
+        return None
+    mean_sq = float(np.mean(np.square(seg, dtype=np.float64)))
+    return 10.0 * math.log10(max(mean_sq, 1e-12))
 
 
 def _prepare_overlap_arrays(

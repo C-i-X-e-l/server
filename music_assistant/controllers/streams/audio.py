@@ -3175,9 +3175,10 @@ class StreamsAudio:
                         mode=transition_mode,
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
-                        fade_out_heard_level_db=(
-                            level_meter.usual_level_db if level_meter is not None else None
+                        fade_out_heard_level_db=self._heard_level_db(
+                            level_meter, streamdetails, discard_position, playback_speed
                         ),
+                        fade_in_playback_speed=fade_in_playback_speed,
                     )
                     applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
@@ -3648,6 +3649,7 @@ class StreamsAudio:
                             fade_out_data=last_fadeout_part,
                             fade_in_bytes_len=incoming_crossfade_size,
                             fade_out_heard_level_db=last_heard_level_db,
+                            fade_in_playback_speed=track_playback_speed,
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
@@ -3702,6 +3704,7 @@ class StreamsAudio:
                 source_buffer: AudioBuffer | None = None
                 holding_back = item_crossfade_mode != CrossfadeMode.DISABLED
                 level_meter = _create_level_meter(item_crossfade_mode, pcm_format)
+                metered_from = float(raw_seek_position)
 
                 if last_fadeout_part:
                     # the item fades in over the one before: it does not start on its end
@@ -3931,6 +3934,16 @@ class StreamsAudio:
                                     await asyncio.sleep(0)
                                 bytes_written += len(remaining_bytes)
                                 del remaining_bytes
+                            # The mixer consumed the opening overlap of this track directly,
+                            # so reset the meter where the body loop resumes and record its
+                            # exact start position for dynamic gain compensation.
+                            level_meter = _create_level_meter(item_crossfade_mode, pcm_format)
+                            metered_from = (
+                                raw_seek_position
+                                + (mix_start_collected + overlap_pulled)
+                                / pcm_sample_size
+                                * track_playback_speed
+                            )
                             # the position was reported for the planned overlap; an
                             # incoming stream that ended short blended less than that,
                             # and the track must not be reported past its own audio
@@ -4030,8 +4043,11 @@ class StreamsAudio:
                     flow_mode=True,
                 ):
                     last_fadeout_part = bytes(crossfade_buffer[-crossfade_buffer_size:])
-                    last_heard_level_db = (
-                        level_meter.usual_level_db if level_meter is not None else None
+                    last_heard_level_db = self._heard_level_db(
+                        level_meter,
+                        queue_track.streamdetails,
+                        metered_from,
+                        track_playback_speed,
                     )
                     last_streamdetails = queue_track.streamdetails
                     last_queue_track = queue_track
@@ -4444,6 +4460,27 @@ class StreamsAudio:
         return mode not in (VolumeNormalizationMode.DISABLED, VolumeNormalizationMode.SOURCE)
 
     # --- Private methods ---
+
+    def _heard_level_db(
+        self,
+        level_meter: TrackLevelMeter | None,
+        streamdetails: StreamDetails,
+        start_position: float,
+        playback_speed: float,
+    ) -> float | None:
+        """
+        Return whole-track usual RMS loudness aligned to the outgoing tail's final gain.
+
+        Compensates for mid-track dynamic volume normalization ramps using ``self.item_gains``
+        so earlier 100 ms blocks sit on the exact gain scale of the outgoing tail buffer.
+        """
+        if level_meter is None:
+            return None
+        if (item_gain := self.item_gains.get(streamdetails)) is None:
+            return level_meter.usual_level_db
+        return level_meter.compensated_usual_level_db(
+            lambda seconds: item_gain.gain_at(start_position + seconds * playback_speed)
+        )
 
     def _notify_provider_stream_started(
         self, streamdetails: StreamDetails, from_item_start: bool
